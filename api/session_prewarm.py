@@ -8,8 +8,11 @@ navigation stays fast (``?msg_limit=`` tail windows + memoized merges), so
 the pain concentrates on that first open per giant session.
 
 This module warms the few largest non-hidden sidecars in the background right
-after the HTTP server starts serving, by issuing the same windowed
-``GET /api/session`` the frontend uses over loopback. That populates the
+after the HTTP server starts serving, by issuing the SAME windowed
+``GET /api/session`` the frontend issues over loopback - including whatever
+benign post-ownership self-repairs that request performs (duplicate-partial
+collapse saves, stale-stream-state clearing). It is not a zero-write path,
+but it writes nothing a user's first open would not write. That populates the
 resident registry, touches the state.db pages, and fills the display-merge
 cache, so a user's first open is a memoized hit.
 
@@ -17,32 +20,38 @@ Design rules:
 - Loopback HTTP through the real handler: no duplicated handler logic, and
   cache/diagnostic behavior stays exactly as a normal request's.
 - Daemon thread; sequential sessions; small pause between them; per-session
-  exceptions are logged and skipped. Shutdown simply makes the requests fail.
-- Best-effort only: never raises into the caller, never blocks startup
-  (the thread waits for the port itself, bounded).
+  failures are printed and skipped. Shutdown simply makes requests fail.
+- Best-effort only: never raises into the caller, never blocks startup (the
+  thread waits for the port itself, bounded).
+- Skips when Web UI auth is enabled (loopback requests would 401) or when
+  MemAvailable is below a 1 GiB floor (restart-loop memory pressure).
 - Disabled with ``HERMES_WEBUI_PREWARM`` set to 0/false/no/off.
 - Startup-only by design: a session evicted from the resident registry later
   in the process lifetime is not re-warmed.
+
+Observability: all lifecycle lines print with a ``[prewarm]`` prefix - the
+WebUI configures no logging handlers, so ``logging`` output would go nowhere.
 """
 
 import json
-import logging
 import os
-import re
 import socket
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-logger = logging.getLogger(__name__)
-
 _PREWARM_MIN_BYTES = 20 * 1024 * 1024
 _PREWARM_MAX_SESSIONS = 3
+_PREWARM_MIN_MEM_AVAILABLE_KB = 1024 * 1024  # 1 GiB floor
 _PORT_WAIT_SECONDS = 60.0
 _REQUEST_TIMEOUT_SECONDS = 90.0
 _BETWEEN_SESSIONS_SLEEP_SECONDS = 2.0
-_SAFE_SID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+
+
+def _say(msg: str) -> None:
+    print(f"[prewarm] {msg}", flush=True)
 
 
 def _enabled() -> bool:
@@ -53,7 +62,26 @@ def _enabled() -> bool:
 def _loopback_host(host: str) -> str:
     if host in ("", "0.0.0.0", "*", "localhost"):
         return "127.0.0.1"
+    if host == "::":
+        return "::1"
     return host
+
+
+def _url_host(host: str) -> str:
+    """Bracket IPv6 literals so ``http://[::1]:port/...`` parses correctly."""
+    return f"[{host}]" if ":" in host else host
+
+
+def _build_opener(scheme: str):
+    if scheme == "https":
+        import ssl
+
+        # The target is our own loopback listener; a self-signed cert (or an
+        # IP-hostname mismatch) must not defeat prewarm.
+        return urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ssl._create_unverified_context())
+        )
+    return urllib.request.build_opener()
 
 
 def _wait_for_port(host: str, port: int, timeout: float) -> bool:
@@ -67,47 +95,70 @@ def _wait_for_port(host: str, port: int, timeout: float) -> bool:
     return False
 
 
-def _session_dir() -> Path | None:
+def _session_dir_and_validator():
     try:
-        from api.models import SESSION_DIR  # lazy: server context, no import cycle
+        from api.models import SESSION_DIR, is_safe_session_id
 
-        return Path(SESSION_DIR)
+        return Path(SESSION_DIR), is_safe_session_id
     except Exception:
-        logger.debug("prewarm: SESSION_DIR unavailable", exc_info=True)
-        return None
+        return None, None
 
 
-def _large_session_candidates(session_dir: Path, limit: int) -> list[tuple[int, str]]:
-    """Largest sidecar files (sid, size) at or above the threshold, size-desc."""
-    out: list[tuple[int, str]] = []
+def _mem_available_kb():
+    """MemAvailable in kB from /proc/meminfo, or None when unreadable."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _large_session_candidates(session_dir: Path, is_safe_sid, limit: int) -> list:
+    """Largest sidecar files (size, sid) at or above the threshold, size-desc.
+
+    Stems starting with ``_`` are reserved index files (``_index.json``,
+    ``_deleted_webui_sessions.json``) and are never session ids.
+    """
+    out = []
     try:
         for p in session_dir.glob("*.json"):
-            sid = p.stem
-            if not _SAFE_SID.match(sid):
+            stem = p.stem
+            if stem.startswith("_") or not is_safe_sid(stem):
                 continue
             try:
                 size = p.stat().st_size
             except OSError:
                 continue
             if size >= _PREWARM_MIN_BYTES:
-                out.append((size, sid))
+                out.append((size, stem))
     except OSError:
-        logger.debug("prewarm: session dir scan failed", exc_info=True)
+        _say("session dir scan failed")
         return []
     out.sort(reverse=True)
     return out[:limit]
 
 
-def _visible_session_ids(scheme: str, host: str, port: int) -> set[str] | None:
+def _visible_session_ids(scheme: str, host: str, port: int):
     """Best-effort visible (non-hidden) session ids from the list API.
 
-    None means "unknown" - the caller then warms all size candidates, which
-    is harmless (an archived session simply gets a warm cache early).
+    Returns a set (possibly EMPTY - a valid, definite answer that skips every
+    candidate) or None when the probe failed / returned an unexpected shape;
+    the caller then warms all size candidates, which is harmless (an archived
+    session simply gets a warm cache early).
     """
-    url = f"{scheme}://{host}:{port}/api/sessions?exclude_hidden=1&sidebar_source=webui"
+    url = (
+        f"{scheme}://{_url_host(host)}:{port}"
+        "/api/sessions?exclude_hidden=1&sidebar_source=webui"
+    )
     try:
-        req = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=30.0) as resp:
+        req = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json", "X-Hermes-Internal": "prewarm"},
+        )
+        with _build_opener(scheme).open(req, timeout=30.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         sessions = data.get("sessions") if isinstance(data, dict) else data
         if not isinstance(sessions, list):
@@ -116,61 +167,88 @@ def _visible_session_ids(scheme: str, host: str, port: int) -> set[str] | None:
         for s in sessions:
             if isinstance(s, dict):
                 sid = s.get("id") or s.get("session_id")
-                if isinstance(sid, str) and _SAFE_SID.match(sid):
+                if isinstance(sid, str) and not sid.startswith("_"):
                     ids.add(sid)
-        return ids or None
+        return ids
     except Exception:
-        logger.debug("prewarm: visible-id probe failed", exc_info=True)
         return None
 
 
-def _warm_one(scheme: str, host: str, port: int, sid: str) -> float | None:
+def _warm_one(scheme: str, host: str, port: int, sid: str) -> float:
     """Issue the frontend's windowed session load; return elapsed seconds."""
     qs = urllib.parse.urlencode(
-        {"session_id": sid, "messages": "1", "msg_limit": "30", "resolve_model": "0"}
+        {
+            "session_id": sid,
+            "messages": "1",
+            "msg_limit": "30",
+            "resolve_model": "0",
+            "expand_renderable": "1",
+        }
     )
-    url = f"{scheme}://{host}:{port}/api/session?{qs}"
-    opener = urllib.request.build_opener()
-    if scheme == "https":
-        import ssl
-
-        opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=ssl._create_unverified_context())
-        )
+    url = f"{scheme}://{_url_host(host)}:{port}/api/session?{qs}"
+    req = urllib.request.Request(
+        url,
+        headers={"Accept": "application/json", "X-Hermes-Internal": "prewarm"},
+    )
     t0 = time.monotonic()
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with opener.open(req, timeout=_REQUEST_TIMEOUT_SECONDS) as resp:
+    with _build_opener(scheme).open(req, timeout=_REQUEST_TIMEOUT_SECONDS) as resp:
         resp.read()
     return time.monotonic() - t0
 
 
-def _run(scheme: str, host: str, port: int) -> None:
+def _run(scheme: str, host: str, port: int, *, session_dir=None, is_safe_sid=None) -> None:
     loopback = _loopback_host(host)
     if not _wait_for_port(loopback, port, _PORT_WAIT_SECONDS):
-        logger.info("prewarm: port %s:%s not accepting within %.0fs; skipping", host, port, _PORT_WAIT_SECONDS)
+        _say(f"port {host}:{port} not accepting within {_PORT_WAIT_SECONDS:.0f}s; skipping")
         return
-    session_dir = _session_dir()
+    try:
+        from api.auth import is_auth_enabled
+
+        if is_auth_enabled():
+            _say("skipped: Web UI auth is enabled; loopback requests would be rejected")
+            return
+    except Exception:
+        pass  # best-effort; per-request 401/403 handling below is the backstop
+    mem = _mem_available_kb()
+    if mem is not None and mem < _PREWARM_MIN_MEM_AVAILABLE_KB:
+        _say(
+            f"skipped: MemAvailable {mem // 1024} MiB below "
+            f"{_PREWARM_MIN_MEM_AVAILABLE_KB // 1024} MiB floor"
+        )
+        return
+    if session_dir is None or is_safe_sid is None:
+        session_dir, is_safe_sid = _session_dir_and_validator()
     if session_dir is None:
         return
-    candidates = _large_session_candidates(session_dir, _PREWARM_MAX_SESSIONS)
+    candidates = _large_session_candidates(session_dir, is_safe_sid, _PREWARM_MAX_SESSIONS)
     if not candidates:
-        logger.info("prewarm: no sidecars >= %sMB; nothing to do", _PREWARM_MIN_BYTES // (1024 * 1024))
+        _say(f"no sidecars >= {_PREWARM_MIN_BYTES // (1024 * 1024)} MB; nothing to do")
         return
     visible = _visible_session_ids(scheme, loopback, port)
-    warmed = 0
+    warmed = skipped = 0
     for size, sid in candidates:
         if visible is not None and sid not in visible:
-            logger.info("prewarm: skipping hidden/archived %s (%.1fMB)", sid, size / 1e6)
+            _say(f"skipping hidden/archived {sid} ({size / 1e6:.1f} MB)")
+            skipped += 1
             continue
+        # Printed before the request so a slow-request watchdog stack dump
+        # (cold opens can exceed its threshold) is attributable to prewarm.
+        _say(f"warming {sid} ({size / 1e6:.1f} MB) ...")
         try:
             elapsed = _warm_one(scheme, loopback, port, sid)
-        except Exception:
-            logger.debug("prewarm: warm failed for %s", sid, exc_info=True)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                _say(f"stopping: HTTP {e.code} on {sid}; auth appears enabled after all")
+                return
+            _say(f"warm failed for {sid}: HTTP {e.code}")
+            continue
+        except Exception as e:
+            _say(f"warm failed for {sid}: {type(e).__name__}: {e}")
             continue
         warmed += 1
-        logger.info("prewarm: warmed %s (%.1fMB) in %.2fs", sid, size / 1e6, elapsed)
+        _say(f"warmed {sid} ({size / 1e6:.1f} MB) in {elapsed:.2f}s")
         time.sleep(_BETWEEN_SESSIONS_SLEEP_SECONDS)
-    logger.info("prewarm: done (%s/%s candidates warmed)", warmed, len(candidates))
+    _say(f"done ({warmed} warmed, {skipped} hidden-skipped, {len(candidates)} candidates)")
 
 
 def start_session_prewarm(host: str, port: int, *, scheme: str = "http") -> bool:
@@ -189,5 +267,4 @@ def start_session_prewarm(host: str, port: int, *, scheme: str = "http") -> bool
         t.start()
         return True
     except Exception:
-        logger.debug("prewarm: thread start failed", exc_info=True)
         return False
