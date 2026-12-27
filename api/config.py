@@ -9284,7 +9284,7 @@ def _current_webui_version() -> str | None:
 # guarantees that even if a future release accidentally reuses the same
 # WebUI version string (or a debug build doesn't have a version), a structural
 # change still invalidates the cache.
-_MODELS_CACHE_SCHEMA_VERSION = 3
+_MODELS_CACHE_SCHEMA_VERSION = 4
 
 
 _models_cache_path = STATE_DIR / "models_cache.json"
@@ -9695,6 +9695,27 @@ def _plugin_tree_stamps(plugin_dir: Path) -> list:
                 continue
             stamps.append([os.path.relpath(path, plugin_dir), st.st_mtime_ns, st.st_size])
     return stamps
+
+
+def _picker_excluded_provider_slugs() -> set[str]:
+    """Provider slugs hidden from the /api/models picker.
+
+    Honors ``model_catalog.excluded_providers`` (config.yaml) so the model
+    picker and the Settings → Providers card (api/providers.py) agree on
+    hidden providers. Canonicalises bedrock aliases (aws/amazon variants)
+    so excluding ``bedrock`` hides every slug the catalog might use.
+    """
+    try:
+        excluded = {
+            str(slug).strip().lower()
+            for slug in (get_config().get("model_catalog") or {}).get("excluded_providers") or ()
+            if str(slug).strip()
+        }
+    except (AttributeError, TypeError):
+        return set()
+    if "bedrock" in excluded:
+        excluded.update({"aws", "aws-bedrock", "amazon", "amazon-bedrock"})
+    return excluded
 
 
 def _models_cache_source_fingerprint() -> dict:
@@ -11395,6 +11416,19 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
         except Exception:
             logger.debug("Failed to detect auth providers from hermes")
 
+        # Claude Code OAuth (~/.claude/.credentials.json): the agent runtime
+        # treats it as a usable anthropic credential, but list_available_providers()
+        # only counts ANTHROPIC_API_KEY-style auth. Mirror the check here or the
+        # picker hides Anthropic entirely on Claude-Code-only machines.
+        if "anthropic" not in detected_providers:
+            try:
+                from api.providers import _anthropic_has_claude_code_credential as _a_cc_cred
+
+                if _a_cc_cred():
+                    detected_providers.add("anthropic")
+            except Exception:
+                logger.debug("Failed to check Claude Code credential for the picker", exc_info=True)
+
         if not _hermes_auth_used:
             try:
                 from api.profiles import get_active_hermes_home as _gah2
@@ -12196,6 +12230,8 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 groups.append(group_entry)
 
             for pid in sorted(detected_providers):
+                if pid.lower() in _picker_excluded_provider_slugs():
+                    continue  # hidden via model_catalog.excluded_providers (#3967)
                 # Custom-provider PIDs are populated above via the
                 # _named_custom_groups branch (or skipped intentionally).
                 # They MUST NOT fall through to the auto_detected_models

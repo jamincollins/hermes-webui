@@ -1377,6 +1377,27 @@ def _write_env_file(env_path: Path, updates: dict[str, str | None]) -> None:
             pass
 
 
+def _anthropic_has_claude_code_credential() -> bool:
+    """True when a Claude Code OAuth credential exists and is usable.
+
+    Reads ~/.claude/.credentials.json via the agent's own helper
+    (agent.anthropic_credentials). Accepts a valid access token or any
+    refresh token — Claude Code refreshes the access token on its next run,
+    matching hermes_cli's own acceptance rule for borrowed credentials.
+    """
+    try:
+        from agent.anthropic_credentials import (
+            is_claude_code_token_valid,
+            read_claude_code_credentials,
+        )
+        creds = read_claude_code_credentials()
+        return bool(creds) and (
+            is_claude_code_token_valid(creds) or bool(creds.get("refreshToken"))
+        )
+    except Exception:
+        return False
+
+
 def _provider_has_key(provider_id: str) -> bool:
     """Check whether a provider has a configured API key.
 
@@ -1420,6 +1441,13 @@ def _provider_has_key(provider_id: str) -> bool:
             return True
     except ImportError:
         pass
+
+    # Claude Code OAuth (~/.claude/.credentials.json): the agent runtime
+    # treats this as a usable anthropic credential, so mirror it here —
+    # otherwise the picker shows Anthropic as unconfigured on machines
+    # where Claude Code is the only Anthropic credential.
+    if provider_id == "anthropic" and _anthropic_has_claude_code_credential():
+        return True
 
     cfg = get_config()
     # Check model.api_key — only match if this provider is the active one.
@@ -2981,6 +3009,22 @@ def get_providers() -> dict[str, Any]:
     known_ids = set(_PROVIDER_DISPLAY.keys()) | set(_PROVIDER_MODELS.keys())
     known_ids.update(plugin_model_provider_ids())
 
+    # Honor the agent-side exclusion list (model_catalog.excluded_providers
+    # in config.yaml) so both surfaces agree on hidden providers.
+    try:
+        _excluded = {
+            str(slug).strip().lower()
+            for slug in (get_config().get("model_catalog") or {}).get("excluded_providers") or ()
+            if str(slug).strip()
+        }
+        _excluded_aliases = {"aws", "aws-bedrock", "amazon", "amazon-bedrock"}
+        if "bedrock" in _excluded:
+            _excluded.update(_excluded_aliases)
+        if _excluded:
+            known_ids = {pid for pid in known_ids if pid.lower() not in _excluded}
+    except (AttributeError, TypeError):
+        pass
+
     # Also detect providers from config.yaml providers section
     cfg = get_config()
     cache_key = _providers_cache_key(cfg)
@@ -3086,12 +3130,17 @@ def get_providers() -> dict[str, Any]:
                             aliased = True
                             break
                     if not aliased:
-                        _plugin_ks = (
-                            str(plugin_auth_status.get("key_source") or "").strip()
-                            if isinstance(plugin_auth_status, dict)
-                            else ""
-                        )
-                        key_source = _plugin_ks or "config_yaml"
+                        if pid == "anthropic" and _anthropic_has_claude_code_credential():
+                            # Credential is the Claude Code OAuth token, not a
+                            # config.yaml API key — label it accurately.
+                            key_source = "oauth"
+                        else:
+                            _plugin_ks = (
+                                str(plugin_auth_status.get("key_source") or "").strip()
+                                if isinstance(plugin_auth_status, dict)
+                                else ""
+                            )
+                            key_source = _plugin_ks or "config_yaml"
             else:
                 _plugin_ks = (
                     str(plugin_auth_status.get("key_source") or "").strip()
