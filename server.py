@@ -724,6 +724,17 @@ def main() -> None:
         logger.debug("Could not install shutdown signal handlers", exc_info=True)
     print(f'  Stop drain budget: {shutdown_drain.budget_seconds:g}s (HERMES_WEBUI_SHUTDOWN_DRAIN_SECONDS)', flush=True)
 
+    # perf: background-prewarm the largest session transcripts so the first
+    # open after a restart is a memoized hit instead of a cold parse+merge
+    # (see api/session_prewarm). Best-effort; never blocks or fails startup.
+    try:
+        from api.session_prewarm import start_session_prewarm
+
+        if start_session_prewarm(HOST, PORT, scheme=scheme):
+            print('[ok] Session prewarm thread started (HERMES_WEBUI_PREWARM=0 to disable)', flush=True)
+    except Exception as e:
+        print(f'[!!] WARNING: Session prewarm failed to start: {e}', flush=True)
+
     try:
         httpd.serve_forever()
     finally:
