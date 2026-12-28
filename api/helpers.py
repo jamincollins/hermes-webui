@@ -996,40 +996,94 @@ _redact_fn_uncached = _build_redact_fn()
 
 
 def _build_exact_value_scrub():
-    """The Agent's exact-value scrub (vault + secret-source registries), or None.
+    """Scrub every runtime-registered exact secret value, of EVERY profile.
 
-    These registries change at runtime inside the WebUI process (agent turns
-    run in-process: a browser_vault fill registers its value, a secret-source
-    load publishes its values) and they are mutated in place, so the WebUI
-    redaction policy fingerprint cannot see them change.  A memoized or
-    prefilter-skipped result could therefore return a value registered after
-    the string was first redacted.  Applying this scrub to the input BEFORE
-    the prefilter and before every memo lookup makes every cached result a
-    pure function of already-scrubbed text: whatever the registries hold now
-    is masked first, so no memo tier can serve it.  It returns its argument
-    unchanged (the same object) when nothing registered occurs in the text,
-    which keeps the redaction no-copy path intact.
+    The Agent masks two exact-value registries: vault values (a browser_vault
+    fill registers its value) and secret-source values (a secret-source load
+    publishes them).  Both change at runtime inside the WebUI process, because
+    agent turns run in-process, and both mutate in place without moving the
+    WebUI redaction policy fingerprint, so a memoized or prefilter-skipped
+    result could return a value registered after the string was first seen.
+    Applying this scrub to the input BEFORE the prefilter and before every
+    memo lookup makes every cached result a function of already-scrubbed text.
+
+    Profile scope: the Agent keys both registries by the profile home active
+    at registration and scrubs with the profile home active NOW.  In the WebUI
+    "active" is process-global (a streaming turn rebinds HERMES_HOME to its
+    profile for the whole turn) and unrelated to the profile of the API request
+    being answered, so a per-call scope is wrong both ways: another profile's
+    values would stay visible while its turn runs, and a profile's own values
+    would stop being masked after its turn ends.  This scrub therefore masks
+    the registered values of all profiles.  Over-masking can only hide text,
+    never expose it.  If the Agent's registry layout is not the one expected,
+    it falls back to the Agent's own current-profile scrub functions.
+
+    Returns its argument unchanged (the same object) when no registered value
+    occurs in the text, which keeps the redaction no-copy path intact.
+    Re-applying it never un-masks a value; it can only re-mask a registered
+    value that happens to occur inside a mask string.
     """
     try:
-        from agent.redact import redact_registered_vault_values
+        from agent import redact_vault_values as _vault
     except ImportError:
-        redact_registered_vault_values = None
+        _vault = None
     try:
-        from agent.redact import redact_secret_source_values
+        from agent import redact_secret_sources as _sources
     except ImportError:
-        redact_secret_source_values = None
-    if redact_registered_vault_values is None and redact_secret_source_values is None:
+        _sources = None
+
+    vault_ok = _vault is not None and all(
+        hasattr(_vault, n)
+        for n in ("_VAULT_REDACTION_VALUES", "_VAULT_REDACTION_LOCK", "vault_values", "REDACTED_VAULT_VALUE")
+    )
+    sources_ok = _sources is not None and all(
+        hasattr(_sources, n)
+        for n in ("_VALUES_BY_HOME", "_LOCK", "secret_source_values", "REDACTED_SECRET_SOURCE_VALUE")
+    )
+
+    def _all_vault_values():
+        registry = _vault._VAULT_REDACTION_VALUES
+        if not registry:
+            return ()
+        with _vault._VAULT_REDACTION_LOCK:
+            scopes = list(registry)
+        values = {v for scope in scopes for v in _vault.vault_values(scope)}
+        return sorted(values, key=len, reverse=True)
+
+    def _all_secret_source_values():
+        registry = _sources._VALUES_BY_HOME
+        if not registry:
+            return ()
+        with _sources._LOCK:
+            homes = {key[0] for key in registry if isinstance(key, tuple) and key}
+        values = {v for home in homes for v in _sources.secret_source_values(home)}
+        return sorted(values, key=len, reverse=True)
+
+    fallbacks = []
+    if not vault_ok and _vault is not None and hasattr(_vault, "redact_registered_vault_values"):
+        fallbacks.append(_vault.redact_registered_vault_values)
+    if not sources_ok and _sources is not None and hasattr(_sources, "redact_secret_source_values"):
+        fallbacks.append(_sources.redact_secret_source_values)
+    if not (vault_ok or sources_ok or fallbacks):
         return None
 
     def _scrub(text):
-        if redact_registered_vault_values is not None:
-            text = redact_registered_vault_values(text)
-        if redact_secret_source_values is not None:
-            text = redact_secret_source_values(text)
+        if not isinstance(text, str) or not text:
+            return text
+        # Same order as the Agent: vault values, then secret-source values.
+        if vault_ok:
+            for value in _all_vault_values():
+                if value in text:
+                    text = text.replace(value, _vault.REDACTED_VAULT_VALUE)
+        if sources_ok:
+            for value in _all_secret_source_values():
+                if value in text:
+                    text = text.replace(value, _sources.REDACTED_SECRET_SOURCE_VALUE)
+        for fallback in fallbacks:
+            text = fallback(text)
         return text
 
     return _scrub
-
 
 _exact_value_scrub = _build_exact_value_scrub()
 
@@ -1213,9 +1267,10 @@ def _redact_fn_cached(text):
     """Memoized full redaction (also imported directly by api/shares.py).
 
     Scrubs runtime-registered exact values first (see _build_exact_value_scrub)
-    so the memo tiers below only ever see already-scrubbed text.  The scrub is
-    idempotent, so a caller that already scrubbed (``_redact_text``) pays only
-    a no-op pass, and nothing at all while the registries are empty.
+    so the memo tiers below only ever see already-scrubbed text.  A caller
+    that already scrubbed (``_redact_text``) pays one more pass that finds
+    nothing to replace (unless a registered value occurs inside a mask
+    string), and nothing at all while the registries are empty.
     """
     if _exact_value_scrub is not None and isinstance(text, str) and text:
         text = _exact_value_scrub(text)
@@ -1453,13 +1508,15 @@ def _redact_text(text: str, *, _enabled: bool | None = None) -> str:
     if _enabled is None:
         from api.config import load_settings
         _enabled = bool(load_settings().get("api_redact_enabled", True))
-    if not _enabled:
-        return text
     # Runtime-registered exact secret values (vault fills, secret sources)
     # carry no marker the prefilter knows and do not rotate the memo tiers,
-    # so they are scrubbed here, before both decisions (fail closed).
+    # so they are scrubbed here, before both decisions (fail closed).  The
+    # Agent masks them even with redaction disabled, so this runs before the
+    # api_redact_enabled opt-out too.
     if _exact_value_scrub is not None:
         text = _exact_value_scrub(text)
+    if not _enabled:
+        return text
     # The prefilter knows only WebUI's fixed markers, not the token shapes a
     # plugin registered with the Agent at runtime. While any exist, every
     # string goes to the Agent (fail closed, #8847); without them the shortcut

@@ -94,3 +94,67 @@ def test_clean_text_identity_preserved_when_nothing_registered(agent_redact):
     """No registered values: unchanged strings keep their identity (no-copy path)."""
     text = CASES["small_no_marker"]
     assert helpers._redact_text(text, _enabled=True) is text
+
+
+# ── profile scope and the api_redact_enabled opt-out (review round 3) ──────
+#
+# The Agent keys vault values by the profile home active when they were
+# registered, and scrubs with the profile home active NOW. In the WebUI that is
+# process-global: a streaming turn rebinds HERMES_HOME to its profile for the
+# whole turn, independent of which profile the API request belongs to. So the
+# per-call scope is wrong both ways (another profile's values stay visible
+# during a turn; a profile's own values stop being masked after its turn).
+# The WebUI scrub therefore masks every registered value of every profile.
+
+
+def _register_under(monkeypatch, agent_redact, home, value):
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    agent_redact.register_vault_redaction_value(value)
+
+
+@pytest.fixture
+def two_profiles(agent_redact, monkeypatch, tmp_path):
+    home_a, home_b = tmp_path / "home_a", tmp_path / "home_a" / "profiles" / "pb"
+    home_b.mkdir(parents=True)
+    yield home_a, home_b
+    vault_mod = sys.modules.get("agent.redact_vault_values")
+    if vault_mod is not None:
+        with vault_mod._VAULT_REDACTION_LOCK:
+            vault_mod._VAULT_REDACTION_VALUES.clear()
+
+
+VALUE_B = "Pq4" + "Xm8rTz2" + "Wk6nHc3Ld"
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_other_profile_value_masked_regardless_of_active_profile(two_profiles, agent_redact, monkeypatch, name):
+    home_a, home_b = two_profiles
+    _register_under(monkeypatch, agent_redact, home_b, VALUE_B)   # registered during a pb turn
+    monkeypatch.setenv("HERMES_HOME", str(home_a))                # pb turn over; default active
+    text = CASES[name].replace(VALUE, VALUE_B)
+    assert VALUE_B not in helpers._redact_text(text, _enabled=True), name
+    assert VALUE_B not in helpers._redact_fn_cached(text), name
+
+
+def test_default_value_masked_while_other_profile_turn_is_active(two_profiles, agent_redact, monkeypatch):
+    home_a, home_b = two_profiles
+    _register_under(monkeypatch, agent_redact, home_a, VALUE)     # default profile's value
+    monkeypatch.setenv("HERMES_HOME", str(home_b))                # a pb turn rebinds HERMES_HOME
+    for name, text in CASES.items():
+        assert VALUE not in helpers._redact_text(text, _enabled=True), name
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_registered_values_masked_even_when_api_redaction_disabled(agent_redact, name):
+    """The Agent masks registered exact values with redaction off; the API must too."""
+    agent_redact.register_vault_redaction_value(VALUE)
+    out = helpers._redact_text(CASES[name], _enabled=False)
+    assert VALUE not in out, name
+    # Opt-out is otherwise honoured: pattern redaction does not run.
+    marker_only = "token: " + helpers._SENSITIVE_CASE_MARKERS[0] + "A" * 24
+    assert helpers._redact_text(marker_only, _enabled=False) == marker_only
+
+
+def test_opt_out_identity_when_nothing_registered(agent_redact):
+    text = CASES["large_marker"]
+    assert helpers._redact_text(text, _enabled=False) is text
