@@ -1015,8 +1015,10 @@ def _build_exact_value_scrub():
     values would stay visible while its turn runs, and a profile's own values
     would stop being masked after its turn ends.  This scrub therefore masks
     the registered values of all profiles.  Over-masking can only hide text,
-    never expose it.  If the Agent's registry layout is not the one expected,
-    it falls back to the Agent's own current-profile scrub functions.
+    never expose it.  The Agent's own current-profile scrubs run afterwards
+    too, so a drift in its registry layout cannot silently disable masking.
+    All values are replaced in one longest-first order across both registries
+    and all profiles, so a short value never splits a longer one.
 
     Returns its argument unchanged (the same object) when no registered value
     occurs in the text, which keeps the redaction no-copy path intact.
@@ -1041,46 +1043,46 @@ def _build_exact_value_scrub():
         for n in ("_VALUES_BY_HOME", "_LOCK", "secret_source_values", "REDACTED_SECRET_SOURCE_VALUE")
     )
 
-    def _all_vault_values():
-        registry = _vault._VAULT_REDACTION_VALUES
-        if not registry:
-            return ()
-        with _vault._VAULT_REDACTION_LOCK:
-            scopes = list(registry)
-        values = {v for scope in scopes for v in _vault.vault_values(scope)}
-        return sorted(values, key=len, reverse=True)
+    def _registered_pairs():
+        """(value, mask) for every registered value of every profile."""
+        pairs = {}
+        if vault_ok and _vault._VAULT_REDACTION_VALUES:
+            with _vault._VAULT_REDACTION_LOCK:
+                scopes = list(_vault._VAULT_REDACTION_VALUES)
+            for scope in scopes:  # lock released: vault_values() takes it again
+                for value in _vault.vault_values(scope):
+                    pairs.setdefault(value, _vault.REDACTED_VAULT_VALUE)
+        if sources_ok and _sources._VALUES_BY_HOME:
+            with _sources._LOCK:
+                homes = {key[0] for key in _sources._VALUES_BY_HOME if isinstance(key, tuple) and key}
+            for home in homes:  # lock released: secret_source_values() takes it again
+                for value in _sources.secret_source_values(home):
+                    pairs.setdefault(value, _sources.REDACTED_SECRET_SOURCE_VALUE)
+        # ONE longest-first order across both registries and all profiles:
+        # replacing a shorter value first could split a longer one that
+        # contains it and leave the rest of the longer secret visible.
+        return sorted(pairs.items(), key=lambda kv: len(kv[0]), reverse=True)
 
-    def _all_secret_source_values():
-        registry = _sources._VALUES_BY_HOME
-        if not registry:
-            return ()
-        with _sources._LOCK:
-            homes = {key[0] for key in registry if isinstance(key, tuple) and key}
-        values = {v for home in homes for v in _sources.secret_source_values(home)}
-        return sorted(values, key=len, reverse=True)
-
-    fallbacks = []
-    if not vault_ok and _vault is not None and hasattr(_vault, "redact_registered_vault_values"):
-        fallbacks.append(_vault.redact_registered_vault_values)
-    if not sources_ok and _sources is not None and hasattr(_sources, "redact_secret_source_values"):
-        fallbacks.append(_sources.redact_secret_source_values)
-    if not (vault_ok or sources_ok or fallbacks):
+    # The Agent's own current-profile scrubs always run afterwards as well:
+    # if its registry layout ever drifts so the enumeration above finds
+    # nothing, the active profile's values are still masked (fail closed).
+    # On the normal path they find nothing left to replace.
+    current_profile = []
+    if _vault is not None and hasattr(_vault, "redact_registered_vault_values"):
+        current_profile.append(_vault.redact_registered_vault_values)
+    if _sources is not None and hasattr(_sources, "redact_secret_source_values"):
+        current_profile.append(_sources.redact_secret_source_values)
+    if not (vault_ok or sources_ok or current_profile):
         return None
 
     def _scrub(text):
         if not isinstance(text, str) or not text:
             return text
-        # Same order as the Agent: vault values, then secret-source values.
-        if vault_ok:
-            for value in _all_vault_values():
-                if value in text:
-                    text = text.replace(value, _vault.REDACTED_VAULT_VALUE)
-        if sources_ok:
-            for value in _all_secret_source_values():
-                if value in text:
-                    text = text.replace(value, _sources.REDACTED_SECRET_SOURCE_VALUE)
-        for fallback in fallbacks:
-            text = fallback(text)
+        for value, mask in _registered_pairs():
+            if value in text:
+                text = text.replace(value, mask)
+        for scrub in current_profile:
+            text = scrub(text)
         return text
 
     return _scrub
@@ -1508,15 +1510,16 @@ def _redact_text(text: str, *, _enabled: bool | None = None) -> str:
     if _enabled is None:
         from api.config import load_settings
         _enabled = bool(load_settings().get("api_redact_enabled", True))
-    # Runtime-registered exact secret values (vault fills, secret sources)
-    # carry no marker the prefilter knows and do not rotate the memo tiers,
-    # so they are scrubbed here, before both decisions (fail closed).  The
-    # Agent masks them even with redaction disabled, so this runs before the
-    # api_redact_enabled opt-out too.
-    if _exact_value_scrub is not None:
-        text = _exact_value_scrub(text)
+    # The api_redact_enabled opt-out is a byte-for-byte pass-through, including
+    # registered exact values: the memory editor writes the API rendition back
+    # to MEMORY.md/USER.md/SOUL.md, so masking here would rewrite user files.
     if not _enabled:
         return text
+    # Runtime-registered exact secret values (vault fills, secret sources)
+    # carry no marker the prefilter knows and do not rotate the memo tiers,
+    # so they are scrubbed here, before both decisions (fail closed).
+    if _exact_value_scrub is not None:
+        text = _exact_value_scrub(text)
     # The prefilter knows only WebUI's fixed markers, not the token shapes a
     # plugin registered with the Agent at runtime. While any exist, every
     # string goes to the Agent (fail closed, #8847); without them the shortcut
