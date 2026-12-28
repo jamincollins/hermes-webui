@@ -1,24 +1,30 @@
-"""Large strings must NOT be memoized by input text alone.
+"""Large strings are memoized, but only under the redaction policy generation.
 
-``_redact_fn_cached`` memoizes strings up to 16,384 characters. An earlier
-revision of this branch added a second LRU for larger strings, keyed only on
-the text. That is unsafe: ``agent.redact.register_redaction_patterns()`` lets
-a plugin extend the secret matcher at runtime, and the installed registry
-exposes no policy generation the cache key could include and no hook that
-could clear the cache. A large blob primed BEFORE such a registration would
-keep being served with the newly-registered secret intact through session,
-SSE and public-share projections.
+``_redact_fn_cached`` memoizes strings up to 16,384 characters in the small
+LRU.  An earlier revision of this branch memoized larger strings keyed only on
+the text — that was unsafe: ``agent.redact.register_redaction_patterns()``
+lets a plugin extend the secret matcher at runtime, and a large blob primed
+BEFORE such a registration would keep being served with the newly-registered
+secret intact through session, SSE and public-share projections.
 
-Until the agent registry exposes a generation, strings above the small-cache
-threshold fail closed: they run the full redactor on every call.
+The registry does expose a policy generation: the fingerprint objects
+(``_PREFIX_RE`` / ``_PREFIX_SUBSTRINGS``) that ``_redaction_policy_state_for``
+reads and that ``_rebuild_prefix_matcher()`` rebinds on every registration.
+``_sync_redaction_policy`` already rotates the small LRU on a fingerprint move
+(#8844).  The large-string memo (``_redact_fn_large_memo``) participates in
+the SAME rotation — it is rebound to a fresh empty memo inside the same lock —
+so an entry computed under a superseded policy is never served afterwards.
+Retention is hard-bounded (per-entry bytes, entry count, total bytes).
 
 Contract verified here:
-  1. a large string is redacted exactly like the uncached redactor;
-  2. no module-level cache retains a large string (only the small LRU exists
-     and it never sees a string above the threshold);
-  3. production-registry regression: prime a large string carrying a token
-     the redactor does not know yet, register a runtime pattern for it, and
-     the NEXT ``redact_session_data`` response is redacted.
+  1. a large string is redacted exactly like the uncached redactor (the memo
+     stores that redactor's output verbatim);
+  2. the memo is policy-scoped: priming a large string, registering a runtime
+     pattern for it, and re-requesting MUST redact with the new pattern
+     (production-registry regression, against the REAL installed
+     agent.redact); the rotation replaces the memo object itself;
+  3. the memo is byte/count-budgeted and oversized entries are not retained;
+  4. large strings never reach the small-string LRU.
 """
 import inspect
 import sys
@@ -41,11 +47,13 @@ SECRET = "gh" + "p_" + "0123456789abcdefghijklmnopqrstuvwxyzAB"
 
 
 @pytest.fixture(autouse=True)
-def _isolate_small_cache():
-    """Start and finish with an empty small-string LRU."""
+def _isolate_caches():
+    """Start and finish with an empty small LRU and a fresh large memo."""
     helpers._redact_fn_lru.cache_clear()
+    helpers._redact_fn_large_memo = helpers._PolicyScopedLargeStringMemo()
     yield
     helpers._redact_fn_lru.cache_clear()
+    helpers._redact_fn_large_memo = helpers._PolicyScopedLargeStringMemo()
 
 
 def _big(secret: str, size: int) -> str:
@@ -64,23 +72,60 @@ def test_large_string_redaction_matches_uncached():
     assert SECRET not in _redact_fn_cached(text)
 
 
-def test_large_string_is_never_memoized():
-    """Above the threshold the redactor runs every time: no cache hit, no
-    cache entry, on any module-level LRU."""
+def test_large_string_memo_is_policy_scoped_not_small_lru():
+    """The memo serves repeat large strings; the small LRU never sees them."""
     text = _big(SECRET, _REDACT_CACHE_MAX_TEXT_LEN + 7000)
 
     first = _redact_fn_cached(text)
     second = _redact_fn_cached(text)
 
     assert second == first
+    assert helpers._redact_fn_large_memo.get(text) == first
     info = helpers._redact_fn_lru.cache_info()
     assert info.hits == 0 and info.misses == 0 and info.currsize == 0, (
         "large string reached the small-string LRU"
     )
-    assert not hasattr(helpers, "_redact_fn_large_lru"), (
-        "a text-keyed large-string cache is back; it must carry a redaction "
-        "policy generation before it can exist"
-    )
+
+
+def test_large_memo_respects_entry_and_count_budgets(monkeypatch):
+    calls = []
+
+    def fake_redact(text):
+        calls.append(text)
+        return text + "!"
+
+    monkeypatch.setattr(helpers, "_redact_fn_uncached", fake_redact)
+
+    # Per-entry cap: a string whose input+output exceed the cap is never
+    # retained, so every call re-runs the redactor (fail-closed, bounded RSS).
+    huge = "x" * (helpers._REDACT_LARGE_CACHE_MAX_ENTRY_BYTES)
+    assert len(huge) > _REDACT_CACHE_MAX_TEXT_LEN
+    _redact_fn_cached(huge)
+    _redact_fn_cached(huge)
+    assert len(calls) == 2, "oversized entry was memoized"
+    assert helpers._redact_fn_large_memo._bytes == 0
+
+    # Entry-count cap: oldest entries are evicted beyond the budget.
+    monkeypatch.setattr(helpers, "_REDACT_LARGE_CACHE_MAX_ENTRIES", 3)
+    for i in range(5):
+        text = f"budget-probe-{i}-" + "y" * (_REDACT_CACHE_MAX_TEXT_LEN + 100)
+        assert _redact_fn_cached(text) == text + "!"
+    memo = helpers._redact_fn_large_memo
+    assert len(memo._entries) <= 3
+    # The most recent entry survived; the oldest did not.
+    assert memo.get("budget-probe-4-" + "y" * (_REDACT_CACHE_MAX_TEXT_LEN + 100)) is not None
+
+
+def test_large_memo_respects_total_byte_budget(monkeypatch):
+    monkeypatch.setattr(helpers, "_redact_fn_uncached", lambda text: text + "!")
+    monkeypatch.setattr(helpers, "_REDACT_LARGE_CACHE_MAX_BYTES", 40_000)
+    monkeypatch.setattr(helpers, "_REDACT_LARGE_CACHE_MAX_ENTRIES", 1000)
+    probe = "z" * (_REDACT_CACHE_MAX_TEXT_LEN + 100)
+    for i in range(3):
+        text = f"bytes-{i}-" + probe
+        _redact_fn_cached(text)
+    memo = helpers._redact_fn_large_memo
+    assert memo._bytes <= 40_000 or len(memo._entries) == 1
 
 
 def test_small_strings_still_use_the_small_cache():
@@ -93,7 +138,7 @@ def test_small_strings_still_use_the_small_cache():
     assert helpers._redact_fn_lru.cache_info().hits >= 1
 
 
-# ── Production-registry regression ─────────────────────────────────────────
+# ── Production-registry regressions ────────────────────────────────────────
 # Uses the REAL installed agent.redact registry (skipped when the agent is not
 # importable): the module-level `_redact_fn_uncached` is `_combined_redact`
 # only when `agent.redact` imported at helpers import time.
@@ -163,3 +208,24 @@ def test_runtime_pattern_registration_is_honored_for_large_strings(agent_registr
     )
     assert _RUNTIME_TOKEN not in session_after["messages"][0]["content"]
     assert session_after["messages"][0]["content"] == oracle
+
+
+def test_policy_rotation_replaces_the_large_memo(agent_registry):
+    """Registration rotates the memo object itself; the retired one is dead."""
+    text = _big(SECRET, _REDACT_CACHE_MAX_TEXT_LEN + 5000)
+    primed = _redact_fn_cached(text)
+    old_memo = helpers._redact_fn_large_memo
+    assert old_memo.get(text) == primed  # memoized under the old policy
+
+    accepted = agent_registry.register_redaction_patterns([_RUNTIME_PATTERN], source="test-rotation")
+    assert accepted == 1
+
+    # The next policy-checked call must detect the fingerprint move and
+    # rotate: fresh memo, honest re-redaction under the new pattern.
+    again = _redact_fn_cached(text)
+    assert helpers._redact_fn_large_memo is not old_memo
+    oracle = _redact_fn_uncached(text)
+    assert again == oracle
+    # The retired memo still holds its old entry but is never consulted:
+    # _redact_fn_cached reads the live global only.
+    assert old_memo.get(text) == primed

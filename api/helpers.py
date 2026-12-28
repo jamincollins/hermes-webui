@@ -3,6 +3,7 @@ Hermes Web UI -- HTTP helper functions.
 """
 import base64 as _base64
 import binascii as _binascii
+import collections
 import errno
 import functools
 import json as _json
@@ -1007,21 +1008,78 @@ _redact_fn_lru = functools.lru_cache(maxsize=_REDACT_CACHE_MAXSIZE)(_redact_fn_u
 # thousands of small recurring strings that actually benefit, or balloon RSS.
 _REDACT_CACHE_MAX_TEXT_LEN = 16384
 
-# Strings above that threshold deliberately stay UNCACHED and re-run the full
-# redactor on every request, even though they dominate the recurring cost of a
-# large session (measured: 59 large strings, 29 unique, 1.68s per request on a
-# real 22MB session). Memoizing them by input text alone is not safe:
-# ``agent.redact.register_redaction_patterns()`` lets a plugin extend the
-# secret matcher at runtime, and the installed registry exposes neither a
-# policy generation the cache key could include nor a hook that could clear
-# it. A large blob primed before such a registration would keep being served
-# with the newly-registered secret intact through session, SSE and
-# public-share projections. Until the agent registry exposes a generation,
-# large strings fail closed.
+# Large strings above that threshold used to stay UNCACHED and re-run the full
+# redactor on every request (measured: they dominate the recurring cost of a
+# large session — a 66MB transcript re-ran ~15 regex passes over 32MB of
+# marker-hit text per full-transcript GET). Memoizing them by input text ALONE
+# is not safe: ``agent.redact.register_redaction_patterns()`` lets a plugin
+# extend the secret matcher at runtime, and a blob primed before such a
+# registration would keep being served with the newly-registered secret intact.
 #
-# tests/test_redact_large_string_cache.py pins this against the real agent
-# registry: prime a large string, register a pattern, the next response must
-# be redacted.
+# The registry does expose a policy generation, though — the fingerprint
+# objects ``_redaction_policy_state_for`` reads (``_PREFIX_RE`` /
+# ``_PREFIX_SUBSTRINGS``, rebound by ``_rebuild_prefix_matcher()`` on every
+# registration). ``_sync_redaction_policy`` already rotates the small LRU on a
+# fingerprint move (#8844). The large-string memo below participates in the
+# SAME rotation: it is rebound to a fresh empty memo inside the same lock, so
+# an entry computed under a superseded policy is never served afterwards.
+# Retention is hard-bounded by entry size, entry count, and total bytes so a
+# handful of giant tool outputs cannot balloon RSS.
+#
+# tests/test_redact_large_string_cache.py pins the contract against the real
+# agent registry: prime a large string, register a pattern, the next response
+# must be redacted.
+_REDACT_LARGE_CACHE_MAX_ENTRIES = 256
+_REDACT_LARGE_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_REDACT_LARGE_CACHE_MAX_ENTRY_BYTES = 8 * 1024 * 1024
+
+
+class _PolicyScopedLargeStringMemo:
+    """Byte-budgeted text -> redacted memo, rotated with the redaction policy.
+
+    Thread-safe: ``get``/``put`` hold a short lock; the (expensive) redaction
+    itself runs outside it. Entries are evicted oldest-first once the entry
+    count or total retained bytes exceeds the budget; strings whose
+    input+output exceed the per-entry cap are never retained.
+    """
+
+    __slots__ = ("_entries", "_bytes", "_lock")
+
+    def __init__(self):
+        self._entries = collections.OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, text):
+        with self._lock:
+            value = self._entries.get(text)
+            if value is not None:
+                self._entries.move_to_end(text)
+            return value
+
+    def put(self, text, redacted):
+        if not isinstance(text, str) or not isinstance(redacted, str):
+            return
+        entry_bytes = sys.getsizeof(text) + sys.getsizeof(redacted)
+        if entry_bytes > _REDACT_LARGE_CACHE_MAX_ENTRY_BYTES:
+            return
+        with self._lock:
+            if text in self._entries:
+                return
+            self._entries[text] = redacted
+            self._bytes += entry_bytes
+            while (
+                len(self._entries) > 1
+                and (
+                    self._bytes > _REDACT_LARGE_CACHE_MAX_BYTES
+                    or len(self._entries) > _REDACT_LARGE_CACHE_MAX_ENTRIES
+                )
+            ):
+                _, victim = self._entries.popitem(last=False)
+                self._bytes -= sys.getsizeof(victim[0]) + sys.getsizeof(victim[1])
+
+
+_redact_fn_large_memo = _PolicyScopedLargeStringMemo()
 
 
 def _redaction_policy_namespace_of(lru):
@@ -1064,14 +1122,16 @@ _redaction_policy_state = _redaction_policy_state_for(_redact_fn_lru)
 def _sync_redaction_policy():
     """Slow path: the memo or the agent policy changed since the last call.
 
-    A policy change ROTATES to a fresh LRU instead of clearing in place. A
+    A policy change ROTATES to a fresh LRU instead of clearing in place.  A
     request already computing under the old policy then finishes into the
     retired cache, which nothing consults again, so it cannot repopulate the
-    live memo with a pre-registration result after the switch. A memo rebound
-    by someone else (tests patch ``_redact_fn_lru``, then restore it) is
+    live memo with a pre-registration result after the switch.  A memo rebound
+    by someone else (tests patch ``_redact_fn_lru``, then restore) is
     adopted and cleared, since its entries may predate the current policy.
+    The large-string memo rotates in the same critical sections: it is only
+    ever served together with the policy state that vouches for it.
     """
-    global _redact_fn_lru, _redaction_policy_state
+    global _redact_fn_lru, _redaction_policy_state, _redact_fn_large_memo
     with _redaction_policy_lock:
         lru = _redact_fn_lru
         state = _redaction_policy_state
@@ -1088,9 +1148,11 @@ def _sync_redaction_policy():
             current = (lru,) + current[1:]
             # Publish the new cache before the state that vouches for it.
             _redact_fn_lru = lru
+            _redact_fn_large_memo = _PolicyScopedLargeStringMemo()
             clear = getattr(retired, "cache_clear", None)
         else:
             clear = getattr(lru, "cache_clear", None)
+            _redact_fn_large_memo = _PolicyScopedLargeStringMemo()
         if callable(clear):
             clear()
         _redaction_policy_state = current
@@ -1108,9 +1170,20 @@ def _current_redaction_policy():
 
 
 def _redact_fn_cached(text):
+    # Resolve the policy state FIRST on every call: this is the check that
+    # detects a fingerprint move and rotates both caches (fail-closed), so
+    # the large-string memo can never serve an entry computed under a
+    # superseded redaction policy.
+    state = _current_redaction_policy()
     if len(text) > _REDACT_CACHE_MAX_TEXT_LEN:
-        return _redact_fn_uncached(text)
-    return _current_redaction_policy()[0](text)
+        memo = _redact_fn_large_memo
+        hit = memo.get(text)
+        if hit is not None:
+            return hit
+        redacted = _redact_fn_uncached(text)
+        memo.put(text, redacted)
+        return redacted
+    return state[0](text)
 
 
 _SENSITIVE_CASE_MARKERS = (
