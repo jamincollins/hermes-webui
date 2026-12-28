@@ -994,6 +994,45 @@ def _build_redact_fn():
 
 _redact_fn_uncached = _build_redact_fn()
 
+
+def _build_exact_value_scrub():
+    """The Agent's exact-value scrub (vault + secret-source registries), or None.
+
+    These registries change at runtime inside the WebUI process (agent turns
+    run in-process: a browser_vault fill registers its value, a secret-source
+    load publishes its values) and they are mutated in place, so the WebUI
+    redaction policy fingerprint cannot see them change.  A memoized or
+    prefilter-skipped result could therefore return a value registered after
+    the string was first redacted.  Applying this scrub to the input BEFORE
+    the prefilter and before every memo lookup makes every cached result a
+    pure function of already-scrubbed text: whatever the registries hold now
+    is masked first, so no memo tier can serve it.  It returns its argument
+    unchanged (the same object) when nothing registered occurs in the text,
+    which keeps the redaction no-copy path intact.
+    """
+    try:
+        from agent.redact import redact_registered_vault_values
+    except ImportError:
+        redact_registered_vault_values = None
+    try:
+        from agent.redact import redact_secret_source_values
+    except ImportError:
+        redact_secret_source_values = None
+    if redact_registered_vault_values is None and redact_secret_source_values is None:
+        return None
+
+    def _scrub(text):
+        if redact_registered_vault_values is not None:
+            text = redact_registered_vault_values(text)
+        if redact_secret_source_values is not None:
+            text = redact_secret_source_values(text)
+        return text
+
+    return _scrub
+
+
+_exact_value_scrub = _build_exact_value_scrub()
+
 # Repeated dashboard polls re-request the same unchanged session payloads, so
 # the combined redactor (~15 regex passes per string) was the dominant CPU cost
 # under concurrent polling — enough to wedge the single-process server behind
@@ -1171,6 +1210,15 @@ def _current_redaction_policy():
 
 
 def _redact_fn_cached(text):
+    """Memoized full redaction (also imported directly by api/shares.py).
+
+    Scrubs runtime-registered exact values first (see _build_exact_value_scrub)
+    so the memo tiers below only ever see already-scrubbed text.  The scrub is
+    idempotent, so a caller that already scrubbed (``_redact_text``) pays only
+    a no-op pass, and nothing at all while the registries are empty.
+    """
+    if _exact_value_scrub is not None and isinstance(text, str) and text:
+        text = _exact_value_scrub(text)
     # Resolve the policy state FIRST on every call: this is the check that
     # detects a fingerprint move and rotates both caches (fail-closed), so
     # the large-string memo can never serve an entry computed under a
@@ -1403,6 +1451,11 @@ def _redact_text(text: str, *, _enabled: bool | None = None) -> str:
         _enabled = bool(load_settings().get("api_redact_enabled", True))
     if not _enabled:
         return text
+    # Runtime-registered exact secret values (vault fills, secret sources)
+    # carry no marker the prefilter knows and do not rotate the memo tiers,
+    # so they are scrubbed here, before both decisions (fail closed).
+    if _exact_value_scrub is not None:
+        text = _exact_value_scrub(text)
     # The prefilter knows only WebUI's fixed markers, not the token shapes a
     # plugin registered with the Agent at runtime. While any exist, every
     # string goes to the Agent (fail closed, #8847); without them the shortcut
