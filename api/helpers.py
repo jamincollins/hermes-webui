@@ -1036,19 +1036,20 @@ def _build_exact_value_scrub():
 
     vault_ok = _vault is not None and all(
         hasattr(_vault, n)
-        for n in ("_VAULT_REDACTION_VALUES", "_VAULT_REDACTION_LOCK", "vault_values", "REDACTED_VAULT_VALUE")
+        for n in ("_VAULT_REDACTION_VALUES", "_VAULT_REDACTION_LOCK", "REDACTED_VAULT_VALUE")
     )
     sources_ok = _sources is not None and all(
         hasattr(_sources, n)
-        for n in ("_VALUES_BY_HOME", "_LOCK", "secret_source_values", "REDACTED_SECRET_SOURCE_VALUE")
+        for n in ("_VALUES_BY_HOME", "_LOCK", "_Applied", "_exact_forms", "REDACTED_SECRET_SOURCE_VALUE")
     )
 
-    # Sorted (value, mask) pairs, rebuilt only when the registries change.
-    # The snapshot holds the registry contents themselves (the value strings,
-    # and the Agent's immutable per-key entries), so equality is exact and
-    # cheap (identity first), and nothing is retained beyond what the Agent
-    # itself holds.
-    cache = {"snapshot": None, "pairs": (), "drift": False}
+    # The masking list is built ONLY from a snapshot of the registries taken
+    # under the Agent's locks, never by re-reading them, so it is a pure
+    # function of that snapshot (plus the pattern policy below): a cache keyed
+    # by snapshot equality can never hold a list that misses a value present
+    # in the snapshot, whatever happens concurrently.  Drift is recomputed on
+    # every call and never cached.
+    cache = {"key": None, "pairs": ()}
     cache_lock = threading.Lock()
 
     def _snapshot():
@@ -1058,45 +1059,59 @@ def _build_exact_value_scrub():
             registry = _vault._VAULT_REDACTION_VALUES
             with _vault._VAULT_REDACTION_LOCK:
                 scopes = list(registry)
-                if len(scopes) != len(registry) or not all(isinstance(k, str) for k in scopes):
+                # Lookups work but enumeration is blind: the Agent's own
+                # scrub (a lookup by the current scope) can still see values.
+                if len(scopes) != len(registry):
                     drift = True
                 vault_part = tuple((k, tuple(registry.get(k) or ())) for k in scopes)
         sources_part = ()
         if sources_ok:
             registry = _sources._VALUES_BY_HOME
             with _sources._LOCK:
-                keys = list(registry)
-                if len(keys) != len(registry) or not all(isinstance(k, tuple) and k for k in keys):
+                # Keys are not interpreted (pairs come from every entry), and the
+                # Agent's own scrub enumerates this registry the same way, so
+                # only the entry type can drift in a way it understands and
+                # this enumeration does not.
+                sources_part = tuple((k, registry.get(k)) for k in list(registry))
+            for _key, entry in sources_part:
+                if not isinstance(entry, (tuple, _sources._Applied)):
                     drift = True
-                sources_part = tuple((k, registry.get(k)) for k in keys)
         return (vault_part, sources_part), drift
+
+    def _pairs_from(snapshot):
+        pairs = {}
+        for _scope, bucket in snapshot[0]:
+            for value in bucket:
+                if isinstance(value, str) and value:
+                    pairs.setdefault(value, _vault.REDACTED_VAULT_VALUE)
+        for _key, entry in snapshot[1]:
+            if isinstance(entry, _sources._Applied):
+                # The Agent's own classifier, applied to the snapshotted
+                # (frozen) entry: what it would register on first read.
+                entry = _sources._exact_forms(entry)
+            if isinstance(entry, tuple):
+                for value in entry:
+                    if isinstance(value, str) and value:
+                        pairs.setdefault(value, _sources.REDACTED_SECRET_SOURCE_VALUE)
+        # ONE longest-first order across both registries and all profiles:
+        # replacing a shorter value first could split a longer one that
+        # contains it and leave the rest of the longer secret visible.
+        return tuple(sorted(pairs.items(), key=lambda kv: len(kv[0]), reverse=True))
 
     def _registered_pairs():
         """(value, mask) for every registered value of every profile, longest first."""
         snapshot, drift = _snapshot()
+        # Classification consults the Agent's credential-shape patterns, which
+        # plugins can extend; the policy LRU object rotates when they change.
+        key = (snapshot, _current_redaction_policy()[0])
         with cache_lock:
-            if cache["snapshot"] == snapshot:
-                return cache["pairs"], cache["drift"]
-        pairs = {}
-        for scope, _bucket in snapshot[0]:
-            for value in _vault.vault_values(scope):  # Agent's own normalisation
-                pairs.setdefault(value, _vault.REDACTED_VAULT_VALUE)
-        for home in {key[0] for key, _entry in snapshot[1] if isinstance(key, tuple) and key}:
-            for value in _sources.secret_source_values(home):  # classifies lazily
-                pairs.setdefault(value, _sources.REDACTED_SECRET_SOURCE_VALUE)
-        # ONE longest-first order across both registries and all profiles:
-        # replacing a shorter value first could split a longer one that
-        # contains it and leave the rest of the longer secret visible.
-        ordered = tuple(sorted(pairs.items(), key=lambda kv: len(kv[0]), reverse=True))
-        # Cache only if nothing changed while the pairs were built: otherwise
-        # a value registered mid-build could be keyed as covered when it is
-        # not.  Lazy classification by the Agent changes the snapshot once;
-        # the next call then finds it stable and caches.
-        after, drift2 = _snapshot()
-        if after == snapshot:
-            with cache_lock:
-                cache.update(snapshot=snapshot, pairs=ordered, drift=drift or drift2)
-        return ordered, drift or drift2
+            if cache["key"] == key:
+                return cache["pairs"], drift
+        pairs = _pairs_from(snapshot)
+        with cache_lock:
+            cache["key"] = key
+            cache["pairs"] = pairs
+        return pairs, drift
 
     # The Agent's own current-profile scrubs run as well whenever the
     # registry layout is not the one enumerated above (or a registry module

@@ -226,3 +226,119 @@ def test_value_registered_at_registry_cap_is_masked(agent_redact):
     agent_redact.register_vault_redaction_value(VALUE)  # evicts the oldest, count unchanged
     for name, text in CASES.items():
         assert VALUE not in helpers._redact_text(text, _enabled=True), name
+
+
+# ── review round 5: cache/drift races and uncovered guards ─────────────────
+
+
+class _OpaqueRegistry(dict):
+    """Simulated layout drift: lookups work (the Agent's path), enumeration is blind."""
+
+    def __iter__(self):
+        return iter(())
+
+    def keys(self):
+        return []
+
+
+def _publish_or_skip(sources, home, values):
+    if not hasattr(sources, "publish_secret_source_values"):
+        pytest.skip("installed agent lacks publish_secret_source_values")
+    sources.publish_secret_source_values(home, values)
+
+
+def test_drift_after_cache_built_still_fails_closed(agent_redact, monkeypatch):
+    """F1: a cached drift=False must not suppress drift detected now."""
+    sources = pytest.importorskip("agent.redact_secret_sources")
+    vault_mod = sys.modules.get("agent.redact_vault_values")
+    if vault_mod is None:
+        pytest.skip("agent.redact_vault_values unavailable")
+    from hermes_constants import get_hermes_home
+
+    home = str(get_hermes_home())
+    _publish_or_skip(sources, home, {"PROBE_API_TOKEN": "Ab1" + "Cd2Ef3Gh4Ij5Kl6Mn7"})
+    try:
+        for _ in range(2):  # build and hit the pairs cache
+            helpers._redact_text(CASES["small_marker"], _enabled=True)
+        with vault_mod._VAULT_REDACTION_LOCK:
+            drifted = _OpaqueRegistry(vault_mod._VAULT_REDACTION_VALUES)
+        monkeypatch.setattr(vault_mod, "_VAULT_REDACTION_VALUES", drifted)
+        agent_redact.register_vault_redaction_value(VALUE)
+        for name, text in CASES.items():
+            assert VALUE not in helpers._redact_text(text, _enabled=True), name
+    finally:
+        sources.publish_secret_source_values(home, {})
+
+
+def test_secret_source_drift_fails_closed(agent_redact, monkeypatch):
+    sources = pytest.importorskip("agent.redact_secret_sources")
+    from hermes_constants import get_hermes_home
+
+    home = str(get_hermes_home())
+    _publish_or_skip(sources, home, {"PROBE_API_TOKEN": VALUE})
+    try:
+        if VALUE in agent_redact.redact_sensitive_text(CASES["small_no_marker"], force=True):
+            pytest.skip("installed agent did not classify the probe value as a secret source")
+        # Drift the Agent still understands but the WebUI enumeration does
+        # not: the classified entry becomes a list instead of a tuple.
+        with sources._LOCK:
+            for key in list(sources._VALUES_BY_HOME):
+                entry = sources._VALUES_BY_HOME[key]
+                if isinstance(entry, tuple):
+                    sources._VALUES_BY_HOME[key] = list(entry)
+        assert VALUE not in agent_redact.redact_sensitive_text(CASES["small_no_marker"], force=True)
+        for name, text in CASES.items():
+            assert VALUE not in helpers._redact_text(text, _enabled=True), name
+    finally:
+        sources.publish_secret_source_values(home, {})
+
+
+def test_remove_and_readd_during_build_is_not_cached_as_missing(agent_redact, monkeypatch):
+    """F2: a value cleared and re-registered (identical contents) while the
+    pairs are being built must still be masked by every later scrub."""
+    vault_mod = sys.modules.get("agent.redact_vault_values")
+    sources = sys.modules.get("agent.redact_secret_sources")
+    if vault_mod is None:
+        pytest.skip("agent.redact_vault_values unavailable")
+    agent_redact.register_vault_redaction_value(VALUE)
+    fired = {"done": False}
+
+    def inject(real):
+        def wrapper(*a, **k):
+            if fired["done"]:
+                return real(*a, **k)
+            fired["done"] = True
+            agent_redact.clear_vault_redaction_values()        # other thread: clear ...
+            try:
+                return real(*a, **k)
+            finally:
+                agent_redact.register_vault_redaction_value(VALUE)  # ... and re-register
+        return wrapper
+
+    monkeypatch.setattr(vault_mod, "vault_values", inject(vault_mod.vault_values))
+    if sources is not None and hasattr(sources, "_exact_forms"):
+        monkeypatch.setattr(sources, "_exact_forms", inject(sources._exact_forms))
+    helpers._redact_text(CASES["small_marker"], _enabled=True)  # build (may fire injection)
+    for _ in range(3):
+        for name, text in CASES.items():
+            assert VALUE not in helpers._redact_text(text, _enabled=True), name
+
+
+def test_module_without_expected_internals_still_scrubs(agent_redact, monkeypatch):
+    """Fast path must not skip the Agent's own scrub when enumeration is unavailable."""
+    import types
+
+    import agent as agent_pkg
+
+    vault_mod = sys.modules.get("agent.redact_vault_values")
+    if vault_mod is None or not hasattr(vault_mod, "redact_registered_vault_values"):
+        pytest.skip("agent.redact_vault_values unavailable")
+    bare = types.SimpleNamespace(redact_registered_vault_values=vault_mod.redact_registered_vault_values)
+    monkeypatch.setattr(agent_pkg, "redact_vault_values", bare, raising=False)
+    monkeypatch.setitem(sys.modules, "agent.redact_vault_values", bare)
+    scrub = helpers._build_exact_value_scrub()
+    assert scrub is not None
+    monkeypatch.undo()  # registration below uses the real module
+    agent_redact.register_vault_redaction_value(VALUE)
+    for name, text in CASES.items():
+        assert VALUE not in scrub(text), name
