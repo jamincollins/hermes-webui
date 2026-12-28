@@ -6,6 +6,7 @@ import binascii as _binascii
 import collections
 import errno
 import functools
+import hashlib as _hashlib
 import json as _json
 import logging
 import os
@@ -1318,9 +1319,59 @@ def _might_contain_sensitive_text_uncached(text: str) -> bool:
     return False
 
 
+# Second tier (behind the text-keyed LRU): a verdict memo keyed by a 16-byte
+# keyed BLAKE2b digest of the text instead of the text itself.  Measured on a
+# real 66MB session's warm full-transcript pass, the text-keyed LRU above
+# thrashed (8192/8192 full, 47,737 misses on a pass where every string had
+# been seen before) and strings over its 2 KiB byte gate were never cached, so
+# the uncached scan cost 5.0s of a 6.1s warm redaction pass.  Retaining the
+# text is what forces the LRU to stay small; a digest key does not retain the
+# text, so this tier can hold every string of several large transcripts.
+#
+# Safety: the verdict is a pure function of the text against fixed module
+# constants (no runtime-registered policy -- plugin patterns bypass the
+# prefilter entirely via ``_current_redaction_policy()[4]``), so a memoized
+# verdict never goes stale.  A false "clean" verdict would require a 128-bit
+# collision between two distinct texts; the digest is keyed with a per-process
+# random key, so collisions cannot be constructed offline.
+# Bounds: ``_SENSITIVE_PREFILTER_DIGEST_MEMO_MAX`` entries of a 16-byte bytes
+# key plus a shared bool -- about 100 bytes each, ~26 MiB at the cap,
+# independent of text size.  Eviction is FIFO in insertion order.
+_SENSITIVE_PREFILTER_DIGEST_MEMO_MAX = 262144
+_SENSITIVE_PREFILTER_DIGEST_KEY = os.urandom(16)
+_sensitive_prefilter_digest_memo: "dict[bytes, bool]" = {}
+_sensitive_prefilter_digest_lock = threading.Lock()
+
+
+def _sensitive_prefilter_digest(text: str) -> bytes:
+    return _hashlib.blake2b(
+        text.encode("utf-8", "surrogatepass"),
+        digest_size=16,
+        key=_SENSITIVE_PREFILTER_DIGEST_KEY,
+    ).digest()
+
+
+def _might_contain_sensitive_text_tiered(text: str) -> bool:
+    """Digest-memoized prefilter verdict; scans only on a digest miss."""
+    if not isinstance(text, str) or not text:
+        return False
+    digest = _sensitive_prefilter_digest(text)
+    verdict = _sensitive_prefilter_digest_memo.get(digest)
+    if verdict is not None:
+        return verdict
+    verdict = _might_contain_sensitive_text_uncached(text)
+    with _sensitive_prefilter_digest_lock:
+        memo = _sensitive_prefilter_digest_memo
+        if digest not in memo:
+            while len(memo) >= _SENSITIVE_PREFILTER_DIGEST_MEMO_MAX:
+                memo.pop(next(iter(memo)))
+            memo[digest] = verdict
+    return verdict
+
+
 _might_contain_sensitive_text_lru = functools.lru_cache(
     maxsize=_SENSITIVE_PREFILTER_CACHE_SIZE
-)(_might_contain_sensitive_text_uncached)
+)(_might_contain_sensitive_text_tiered)
 
 
 def _might_contain_sensitive_text(text: str) -> bool:
@@ -1333,7 +1384,7 @@ def _might_contain_sensitive_text(text: str) -> bool:
     if not isinstance(text, str) or not text:
         return False
     if sys.getsizeof(text) > _SENSITIVE_PREFILTER_MAX_ENTRY_BYTES:
-        return _might_contain_sensitive_text_uncached(text)
+        return _might_contain_sensitive_text_tiered(text)
     return _might_contain_sensitive_text_lru(text)
 
 
