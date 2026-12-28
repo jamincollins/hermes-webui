@@ -210,3 +210,19 @@ def test_unknown_registry_key_shape_fails_closed(agent_redact, monkeypatch):
 def test_opt_out_identity_when_nothing_registered(agent_redact):
     text = CASES["large_marker"]
     assert helpers._redact_text(text, _enabled=False) is text
+
+
+def test_value_registered_at_registry_cap_is_masked(agent_redact):
+    """The pairs cache must notice a registration that keeps the count equal
+    (the Agent evicts its oldest value at the per-profile cap)."""
+    vault_mod = sys.modules.get("agent.redact_vault_values")
+    cap = getattr(vault_mod, "_VAULT_REDACTION_MAX_PER_PROFILE", None)
+    if not cap:
+        pytest.skip("installed agent has no per-profile vault cap")
+    for i in range(cap):
+        agent_redact.register_vault_redaction_value(f"Filler{i:03d}Vq7Lx9Rt4mNb")
+    for name, text in CASES.items():
+        helpers._redact_text(text, _enabled=True)  # pairs cached at the cap
+    agent_redact.register_vault_redaction_value(VALUE)  # evicts the oldest, count unchanged
+    for name, text in CASES.items():
+        assert VALUE not in helpers._redact_text(text, _enabled=True), name

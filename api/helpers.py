@@ -1043,46 +1043,92 @@ def _build_exact_value_scrub():
         for n in ("_VALUES_BY_HOME", "_LOCK", "secret_source_values", "REDACTED_SECRET_SOURCE_VALUE")
     )
 
-    def _registered_pairs():
-        """(value, mask) for every registered value of every profile."""
-        pairs = {}
-        if vault_ok and _vault._VAULT_REDACTION_VALUES:
+    # Sorted (value, mask) pairs, rebuilt only when the registries change.
+    # The snapshot holds the registry contents themselves (the value strings,
+    # and the Agent's immutable per-key entries), so equality is exact and
+    # cheap (identity first), and nothing is retained beyond what the Agent
+    # itself holds.
+    cache = {"snapshot": None, "pairs": (), "drift": False}
+    cache_lock = threading.Lock()
+
+    def _snapshot():
+        drift = False
+        vault_part = ()
+        if vault_ok:
+            registry = _vault._VAULT_REDACTION_VALUES
             with _vault._VAULT_REDACTION_LOCK:
-                scopes = list(_vault._VAULT_REDACTION_VALUES)
-            for scope in scopes:  # lock released: vault_values() takes it again
-                for value in _vault.vault_values(scope):
-                    pairs.setdefault(value, _vault.REDACTED_VAULT_VALUE)
-        if sources_ok and _sources._VALUES_BY_HOME:
+                scopes = list(registry)
+                if len(scopes) != len(registry) or not all(isinstance(k, str) for k in scopes):
+                    drift = True
+                vault_part = tuple((k, tuple(registry.get(k) or ())) for k in scopes)
+        sources_part = ()
+        if sources_ok:
+            registry = _sources._VALUES_BY_HOME
             with _sources._LOCK:
-                homes = {key[0] for key in _sources._VALUES_BY_HOME if isinstance(key, tuple) and key}
-            for home in homes:  # lock released: secret_source_values() takes it again
-                for value in _sources.secret_source_values(home):
-                    pairs.setdefault(value, _sources.REDACTED_SECRET_SOURCE_VALUE)
+                keys = list(registry)
+                if len(keys) != len(registry) or not all(isinstance(k, tuple) and k for k in keys):
+                    drift = True
+                sources_part = tuple((k, registry.get(k)) for k in keys)
+        return (vault_part, sources_part), drift
+
+    def _registered_pairs():
+        """(value, mask) for every registered value of every profile, longest first."""
+        snapshot, drift = _snapshot()
+        with cache_lock:
+            if cache["snapshot"] == snapshot:
+                return cache["pairs"], cache["drift"]
+        pairs = {}
+        for scope, _bucket in snapshot[0]:
+            for value in _vault.vault_values(scope):  # Agent's own normalisation
+                pairs.setdefault(value, _vault.REDACTED_VAULT_VALUE)
+        for home in {key[0] for key, _entry in snapshot[1] if isinstance(key, tuple) and key}:
+            for value in _sources.secret_source_values(home):  # classifies lazily
+                pairs.setdefault(value, _sources.REDACTED_SECRET_SOURCE_VALUE)
         # ONE longest-first order across both registries and all profiles:
         # replacing a shorter value first could split a longer one that
         # contains it and leave the rest of the longer secret visible.
-        return sorted(pairs.items(), key=lambda kv: len(kv[0]), reverse=True)
+        ordered = tuple(sorted(pairs.items(), key=lambda kv: len(kv[0]), reverse=True))
+        # Cache only if nothing changed while the pairs were built: otherwise
+        # a value registered mid-build could be keyed as covered when it is
+        # not.  Lazy classification by the Agent changes the snapshot once;
+        # the next call then finds it stable and caches.
+        after, drift2 = _snapshot()
+        if after == snapshot:
+            with cache_lock:
+                cache.update(snapshot=snapshot, pairs=ordered, drift=drift or drift2)
+        return ordered, drift or drift2
 
-    # The Agent's own current-profile scrubs always run afterwards as well:
-    # if its registry layout ever drifts so the enumeration above finds
-    # nothing, the active profile's values are still masked (fail closed).
-    # On the normal path they find nothing left to replace.
+    # The Agent's own current-profile scrubs run as well whenever the
+    # registry layout is not the one enumerated above (or a registry module
+    # lacks the expected internals), so layout drift cannot silently disable
+    # masking (fail closed).  On the normal path they are skipped: everything
+    # they would mask is already in the enumerated union.
     current_profile = []
     if _vault is not None and hasattr(_vault, "redact_registered_vault_values"):
-        current_profile.append(_vault.redact_registered_vault_values)
+        current_profile.append((vault_ok, _vault.redact_registered_vault_values))
     if _sources is not None and hasattr(_sources, "redact_secret_source_values"):
-        current_profile.append(_sources.redact_secret_source_values)
+        current_profile.append((sources_ok, _sources.redact_secret_source_values))
     if not (vault_ok or sources_ok or current_profile):
         return None
 
     def _scrub(text):
         if not isinstance(text, str) or not text:
             return text
-        for value, mask in _registered_pairs():
+        # Empty-registry fast path (the Agent's own scrubs return early the
+        # same way): no snapshot, no locks.
+        if (
+            (not vault_ok or not _vault._VAULT_REDACTION_VALUES)
+            and (not sources_ok or not _sources._VALUES_BY_HOME)
+            and all(enumerated for enumerated, _scrub_fn in current_profile)
+        ):
+            return text
+        pairs, drift = _registered_pairs()
+        for value, mask in pairs:
             if value in text:
                 text = text.replace(value, mask)
-        for scrub in current_profile:
-            text = scrub(text)
+        for enumerated, scrub in current_profile:
+            if drift or not enumerated:
+                text = scrub(text)
         return text
 
     return _scrub
