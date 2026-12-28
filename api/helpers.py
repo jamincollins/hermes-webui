@@ -1913,73 +1913,124 @@ def _redact_message_content_part(part, *, _enabled: bool):
     return result
 
 
-def _scrub_alias_record(record):
+def _has_public_internal_fields(record) -> bool:
+    """True when ``record`` carries at least one private replay alias."""
+    return any(key in _PUBLIC_MESSAGE_INTERNAL_FIELDS for key in record)
+
+
+def _scrub_alias_record(record, *, cow: bool = False):
     """Copy one schema record while removing private replay aliases.
 
     This deliberately copies only one record level.  Values such as a tool's
     ``args`` or a function's opaque ``arguments`` are business payloads, not
     nested WebUI records, so parsing or recursively walking them would corrupt
     valid user data.
+
+    ``cow`` (copy-on-write) is opt-in for callers whose output is serialized
+    and discarded without mutation — the public display projection relies on
+    the same read-only invariant as ``_redact_value``: a record without
+    internal aliases is returned AS-IS instead of deep-copied, and retained
+    values of a rebuilt record are shared rather than copied.  The default
+    (deep copy) preserves the snapshot semantics the streaming and import
+    boundaries rely on for live or parsed data.
     """
     if not isinstance(record, dict):
         return _copy_json_value(record)
+    if cow and not _has_public_internal_fields(record):
+        return record
     return {
-        key: _copy_json_value(value)
+        key: (value if cow else _copy_json_value(value))
         for key, value in record.items()
         if key not in _PUBLIC_MESSAGE_INTERNAL_FIELDS
     }
 
 
-def _scrub_content_part(part):
+def _scrub_content_part(part, *, cow: bool = False):
     """Scrub one canonical ``messages[*].content[*]`` part."""
-    return _scrub_alias_record(part)
+    return _scrub_alias_record(part, cow=cow)
 
 
-def _scrub_function_record(function):
+def _scrub_function_record(function, *, cow: bool = False):
     """Scrub a tool-call function envelope without parsing arguments."""
-    return _scrub_alias_record(function)
+    return _scrub_alias_record(function, cow=cow)
 
 
-def _scrub_tool_call_record(tool_call):
+def _scrub_tool_call_record(tool_call, *, cow: bool = False):
     """Scrub one canonical tool-call record and its function envelope."""
-    result = _scrub_alias_record(tool_call)
     if not isinstance(tool_call, dict):
-        return result
+        return _copy_json_value(tool_call)
     function = tool_call.get("function")
-    if isinstance(function, dict):
-        result["function"] = _scrub_function_record(function)
+    rebuild_function = isinstance(function, dict)
+    if cow and not rebuild_function and not _has_public_internal_fields(tool_call):
+        return tool_call
+    result = {
+        key: (value if cow else _copy_json_value(value))
+        for key, value in tool_call.items()
+        if key not in _PUBLIC_MESSAGE_INTERNAL_FIELDS
+    }
+    if rebuild_function:
+        result["function"] = _scrub_function_record(function, cow=cow)
     return result
 
 
-def _scrub_message_record(message, *, preserve_api_content: bool = False):
+def _scrub_message_record(message, *, preserve_api_content: bool = False, cow: bool = False):
     """Scrub one message record along its authoritative nested schema paths."""
     if not isinstance(message, dict):
         return _copy_json_value(message)
-    result = _scrub_alias_record(message)
-    if preserve_api_content and isinstance(message.get("api_content"), str) and message.get("api_content"):
-        result["api_content"] = message["api_content"]
     content = message.get("content")
-    if isinstance(content, list):
-        result["content"] = [_scrub_content_part(part) for part in content]
     tool_calls = message.get("tool_calls")
-    if isinstance(tool_calls, list):
-        result["tool_calls"] = [_scrub_tool_call_record(call) for call in tool_calls]
+    api_content = message.get("api_content")
+    keeps_api_content = (
+        preserve_api_content and isinstance(api_content, str) and api_content
+    )
+    rebuild_content = isinstance(content, list)
+    rebuild_tool_calls = isinstance(tool_calls, list)
+    if (
+        cow
+        and not keeps_api_content
+        and not rebuild_content
+        and not rebuild_tool_calls
+        and not _has_public_internal_fields(message)
+    ):
+        # Copy-on-write: nothing to strip and nothing to rebuild — share the
+        # record itself.  Callers with cow=True serialize and discard; they
+        # never mutate the result or its retained subtrees.
+        return message
+    result = {
+        key: (value if cow else _copy_json_value(value))
+        for key, value in message.items()
+        if key not in _PUBLIC_MESSAGE_INTERNAL_FIELDS
+    }
+    if keeps_api_content:
+        result["api_content"] = api_content
+    if rebuild_content:
+        result["content"] = [
+            _scrub_content_part(part, cow=cow) for part in content
+        ]
+    if rebuild_tool_calls:
+        result["tool_calls"] = [
+            _scrub_tool_call_record(call, cow=cow) for call in tool_calls
+        ]
     return result
 
 
-def _scrub_message_records(messages, *, preserve_api_content: bool = False):
+def _scrub_message_records(messages, *, preserve_api_content: bool = False, cow: bool = False):
     if not isinstance(messages, list):
         return _copy_json_value(messages)
     return [
-        _scrub_message_record(message, preserve_api_content=preserve_api_content)
+        _scrub_message_record(
+            message,
+            preserve_api_content=preserve_api_content,
+            cow=cow,
+        )
         for message in messages
     ]
 
 
-def _scrub_tool_call_records(tool_calls):
+def _scrub_tool_call_records(tool_calls, *, cow: bool = False):
     if not isinstance(tool_calls, list):
         return _copy_json_value(tool_calls)
-    return [_scrub_tool_call_record(call) for call in tool_calls]
+    return [_scrub_tool_call_record(call, cow=cow) for call in tool_calls]
 
 
 def _scrub_runtime_journal_snapshot(snapshot):
@@ -2004,6 +2055,7 @@ def scrub_internal_replay_fields(
     *,
     preserve_message_api_content: bool = False,
     message_records: bool | None = None,
+    cow: bool = False,
 ):
     """Copy runtime data and scrub aliases at authoritative schema positions.
 
@@ -2014,13 +2066,19 @@ def scrub_internal_replay_fields(
     performed, so arbitrary nested tool arguments remain byte-for-byte intact.
     The Agent boundary may retain a message record's trusted ``api_content``;
     public/import boundaries use the default, stripping it everywhere.
+
+    ``cow`` applies copy-on-write sharing to the RECORD-level scrubbers
+    (message/content-part/tool-call/function records) only; the session-shaped
+    dictionary branch keeps its deep-copy snapshot semantics.  See
+    ``_scrub_alias_record`` for the read-only contract cow callers must uphold.
     """
     if isinstance(value, list):
         if message_records is False:
-            return _scrub_tool_call_records(value)
+            return _scrub_tool_call_records(value, cow=cow)
         return _scrub_message_records(
             value,
             preserve_api_content=preserve_message_api_content,
+            cow=cow,
         )
     if not isinstance(value, dict):
         return _copy_json_value(value)
@@ -2046,7 +2104,11 @@ def _public_message_projection(message, *, _enabled: bool, _active_turn_token=No
         and _active_turn_token is not None
         and message.get("_active_turn_token") == _active_turn_token
     )
-    message = scrub_internal_replay_fields([message], message_records=True)[0]
+    # Display projection: the result is serialized and discarded, never
+    # mutated — cow shares clean records/subtrees instead of deep-copying
+    # the whole transcript per response (the same read-only invariant
+    # _redact_value relies on).
+    message = scrub_internal_replay_fields([message], message_records=True, cow=True)[0]
     if not isinstance(message, dict):
         return _redact_value(message, _enabled=_enabled)
     item = {}
