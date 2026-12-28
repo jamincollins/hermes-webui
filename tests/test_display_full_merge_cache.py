@@ -436,3 +436,52 @@ def test_full_hit_serves_identical_regeneration_and_hydration(env, query, monkey
         routes._display_merge_cache.clear()
     cold = _get(routes, env.sid, query)
     assert _stable(cold) == _stable(second)
+
+
+def test_anchor_scene_saved_after_full_hit_is_served(env):
+    """Review R1: hydration must really run, and a later scene save must show.
+
+    The other handler tests use a fixture with no anchor scenes, where
+    hydration returns its input unchanged; this one attaches a real scene to
+    an assistant message AFTER the full transcript (and its hydrated rows) was
+    memoized, then requires the next full GET to carry it, a memo-served repeat
+    to equal it, and a forced no-cache recompute to equal both.
+    """
+    routes, models = env.routes, env.models
+    if routes._state_db_session_signature(env.sid) is None:
+        pytest.skip("state.db session revision unavailable in this environment")
+    # End on an assistant turn so a real regeneration revision is minted (the
+    # base fixture ends on a user turn, where the revision is legitimately None).
+    _append_state_db_rows(env.db, env.sid, [
+        {"role": "assistant", "content": "closing assistant row", "timestamp": 2100.0},
+    ])
+    first = _get(routes, env.sid, "&msg_limit=all")
+    assert first.get("regeneration_revision"), "fixture must exercise the regeneration path"
+    assert not any("_anchor_activity_scene" in m for m in first["messages"])
+    memo_hit = _get(routes, env.sid, "&msg_limit=all")
+    assert memo_hit.get("regeneration_revision") == first["regeneration_revision"]
+    idx, target = next(
+        (i, m) for i, m in enumerate(first["messages"]) if m.get("role") == "assistant"
+    )
+    ref = routes._assistant_anchor_scene_message_ref(target)
+    assert ref
+    scene = {"version": 1, "groups": []}
+    s = models.Session.load(env.sid)
+    s.anchor_activity_scenes = {
+        ref: {"message_ref": ref, "message_index": idx, "scene": scene}
+    }
+    s.save(touch_updated_at=False)
+    with models.LOCK:
+        models.SESSIONS.pop(env.sid, None)
+
+    second = _get(routes, env.sid, "&msg_limit=all")
+    assert second["messages"][idx].get("_anchor_activity_scene") is not None, (
+        "scene saved after a full-merge hit was not served"
+    )
+    third = _get(routes, env.sid, "&msg_limit=all")  # memo hit, derived rows reused
+    assert _stable(third) == _stable(second)
+    with routes._display_merge_cache_lock:
+        routes._display_full_merge_cache.clear()
+        routes._display_merge_cache.clear()
+    cold = _get(routes, env.sid, "&msg_limit=all")
+    assert _stable(cold) == _stable(third)
