@@ -14,8 +14,10 @@ Contract verified here:
   4. the memo is bounded and evicts in insertion order;
   5. the digest is keyed: an unkeyed BLAKE2b of the same text is not the key.
 """
+import collections
 import hashlib
 import random
+import time
 import sys
 from pathlib import Path
 
@@ -29,7 +31,13 @@ from api import helpers  # noqa: E402
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     helpers._might_contain_sensitive_text_lru.cache_clear()
-    monkeypatch.setattr(helpers, "_sensitive_prefilter_digest_memo", {})
+    # Fresh memo of the MODULE's own container type, so the eviction-cost test
+    # exercises the real structure rather than one chosen by the test.
+    monkeypatch.setattr(
+        helpers,
+        "_sensitive_prefilter_digest_memo",
+        type(helpers._sensitive_prefilter_digest_memo)(),
+    )
     yield
     helpers._might_contain_sensitive_text_lru.cache_clear()
 
@@ -127,3 +135,25 @@ def test_digest_is_keyed():
 def test_lone_surrogates_do_not_raise():
     text = "broken \ud800 surrogate " * 300
     assert helpers._might_contain_sensitive_text(text) is helpers._might_contain_sensitive_text_uncached(text)
+
+
+def test_saturated_eviction_stays_cheap(monkeypatch):
+    """Review D1: at the real cap, FIFO eviction must be O(1) per insert.
+
+    A plain dict evicted with ``pop(next(iter(d)))`` measured 10.1s for 200k
+    evicting inserts at this cap (dummy-slot rescans under the lock);
+    OrderedDict.popitem(last=False) measured 0.2s. The scan is stubbed out so
+    this times only digest + memo work; the bound is ~10x the good case.
+    """
+    monkeypatch.setattr(helpers, "_might_contain_sensitive_text_uncached", lambda text: False)
+    cap = helpers._SENSITIVE_PREFILTER_DIGEST_MEMO_MAX
+    tiered = helpers._might_contain_sensitive_text_tiered
+    for i in range(cap):
+        tiered(f"fill-{i}")
+    assert len(helpers._sensitive_prefilter_digest_memo) == cap
+    t0 = time.perf_counter()
+    for i in range(200_000):
+        tiered(f"evict-{i}")
+    elapsed = time.perf_counter() - t0
+    assert len(helpers._sensitive_prefilter_digest_memo) == cap
+    assert elapsed < 4.0, f"200k evicting inserts took {elapsed:.2f}s"
