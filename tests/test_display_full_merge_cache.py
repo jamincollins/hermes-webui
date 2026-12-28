@@ -218,12 +218,16 @@ def test_store_then_probe_round_trip_and_copies(helper_env):
 
 def test_reader_kwargs_change_misses(helper_env):
     routes, s = helper_env.routes, helper_env.session
-    _store(routes, s, {"profile": None}, [dict(m) for m in s.messages])
-    assert routes._display_full_merge_cached_messages(s, {"profile": None}) is not None
-    assert routes._display_full_merge_cached_messages(s, {"profile": None, "limit": 50000}) is None
-    assert routes._display_full_merge_cached_messages(
-        s, {"profile": None, "include_row_identity": True}
-    ) is None
+    base = {"profile": None}
+    _store(routes, s, base, [dict(m) for m in s.messages])
+    assert routes._display_full_merge_cached_messages(s, base) is not None
+    # Each differing scope is checked against a freshly stored entry: a miss
+    # releases the entry, so reusing one store would make later checks vacuous.
+    for other in ({"profile": None, "limit": 50000},
+                  {"profile": None, "include_row_identity": True}):
+        _store(routes, s, base, [dict(m) for m in s.messages])
+        assert s.session_id in routes._display_full_merge_cache
+        assert routes._display_full_merge_cached_messages(s, other) is None, other
 
 
 def test_state_db_revision_change_misses(helper_env):
