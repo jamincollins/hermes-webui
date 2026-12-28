@@ -1075,8 +1075,8 @@ class _PolicyScopedLargeStringMemo:
                     or len(self._entries) > _REDACT_LARGE_CACHE_MAX_ENTRIES
                 )
             ):
-                _, victim = self._entries.popitem(last=False)
-                self._bytes -= sys.getsizeof(victim[0]) + sys.getsizeof(victim[1])
+                victim_text, victim_redacted = self._entries.popitem(last=False)
+                self._bytes -= sys.getsizeof(victim_text) + sys.getsizeof(victim_redacted)
 
 
 _redact_fn_large_memo = _PolicyScopedLargeStringMemo()

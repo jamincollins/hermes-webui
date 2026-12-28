@@ -117,15 +117,55 @@ def test_large_memo_respects_entry_and_count_budgets(monkeypatch):
 
 
 def test_large_memo_respects_total_byte_budget(monkeypatch):
+    """The retained-byte counter must track the entries actually held.
+
+    Regression: eviction once unpacked ``(text, redacted)`` into ``_, victim``
+    and subtracted ``getsizeof(victim[0]) + getsizeof(victim[1])`` -- two
+    1-character strings -- so the counter only ever grew. Past the budget,
+    every put then evicted down to a single entry and the memo silently
+    stopped serving a working set far smaller than the budget.
+    """
     monkeypatch.setattr(helpers, "_redact_fn_uncached", lambda text: text + "!")
-    monkeypatch.setattr(helpers, "_REDACT_LARGE_CACHE_MAX_BYTES", 40_000)
+    entry = sys.getsizeof("x" * (_REDACT_CACHE_MAX_TEXT_LEN + 120)) * 2
+    # Budget holds exactly three entries.
+    monkeypatch.setattr(helpers, "_REDACT_LARGE_CACHE_MAX_BYTES", entry * 3 + 64)
     monkeypatch.setattr(helpers, "_REDACT_LARGE_CACHE_MAX_ENTRIES", 1000)
     probe = "z" * (_REDACT_CACHE_MAX_TEXT_LEN + 100)
-    for i in range(3):
-        text = f"bytes-{i}-" + probe
+    texts = [f"bytes-{i:04d}-" + probe for i in range(12)]
+    for text in texts:
         _redact_fn_cached(text)
     memo = helpers._redact_fn_large_memo
-    assert memo._bytes <= 40_000 or len(memo._entries) == 1
+    real = sum(sys.getsizeof(k) + sys.getsizeof(v) for k, v in memo._entries.items())
+    assert memo._bytes == real, f"counter {memo._bytes} != retained {real}"
+    assert memo._bytes <= helpers._REDACT_LARGE_CACHE_MAX_BYTES
+    assert len(memo._entries) == 3, "memo collapsed instead of holding its budget"
+    assert list(memo._entries) == texts[-3:]
+
+
+def test_large_memo_keeps_serving_a_small_working_set(monkeypatch):
+    """A working set well under budget must stay resident across many inserts."""
+    calls = []
+
+    def fake(text):
+        calls.append(text)
+        return text + "!"
+
+    monkeypatch.setattr(helpers, "_redact_fn_uncached", fake)
+    entry = sys.getsizeof("w" * (_REDACT_CACHE_MAX_TEXT_LEN + 120)) * 2
+    monkeypatch.setattr(helpers, "_REDACT_LARGE_CACHE_MAX_BYTES", entry * 4 + 64)
+    monkeypatch.setattr(helpers, "_REDACT_LARGE_CACHE_MAX_ENTRIES", 1000)
+    probe = "w" * (_REDACT_CACHE_MAX_TEXT_LEN + 100)
+    # Push far more cumulative bytes than the budget through the memo first.
+    for i in range(40):
+        _redact_fn_cached(f"churn-{i:04d}-" + probe)
+    working = [f"hot-{i}-" + probe for i in range(3)]
+    for text in working:
+        _redact_fn_cached(text)
+    calls.clear()
+    for _ in range(10):
+        for text in working:
+            _redact_fn_cached(text)
+    assert calls == [], f"{len(calls)} misses on a 3-entry working set under budget"
 
 
 def test_small_strings_still_use_the_small_cache():
