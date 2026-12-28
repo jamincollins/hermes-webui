@@ -13136,6 +13136,7 @@ def _display_full_merge_cached_messages(
     *,
     owner_positions=None,
     summary_out=None,
+    entry_out=None,
 ):
     """Return the memoized full-transcript merge (READ-ONLY list) or None.
 
@@ -13189,10 +13190,48 @@ def _display_full_merge_cached_messages(
         if summary_out is not None:
             summary_out.clear()
             summary_out.update(entry["summary"])
+        if entry_out is not None:
+            entry_out["entry"] = entry
         return entry["messages"]
 
 
-def _display_full_merge_store(session, key, merged, reader_kwargs, *, owner_positions=None) -> list:
+def _display_full_merge_derived_get(entry, name, default=None):
+    """Read a derived value memoized on a served full-merge entry."""
+    if entry is None:
+        return default
+    with _display_merge_cache_lock:
+        return entry.get("derived", {}).get(name, default)
+
+
+def _display_full_merge_derived_put(session, entry, reader_kwargs, name, value) -> bool:
+    """Memoize a value derived from the state ``entry`` vouches for.
+
+    Derived values (hydrated rows, the regeneration revision) are computed
+    AFTER the entry was served or stored, from live session/state.db reads.
+    They are stored only if the full key re-derived now still equals the
+    entry's key and the entry is still the cached one -- so a value computed
+    while a commit or sidecar save landed is never attached to the older key.
+    """
+    if entry is None:
+        return False
+    sid = str(getattr(session, "session_id", "") or "")
+    if not sid or _display_merge_session_is_active(session):
+        return False
+    current = _display_full_merge_key(
+        session,
+        _webui_sidecar_lineage_messages_for_display(session),
+        reader_kwargs,
+    )
+    if current is None or current != (entry.get("key"), entry.get("scope")):
+        return False
+    with _display_merge_cache_lock:
+        if _display_full_merge_cache.get(sid) is not entry:
+            return False
+        entry.setdefault("derived", {})[name] = value
+    return True
+
+
+def _display_full_merge_store(session, key, merged, reader_kwargs, *, owner_positions=None, entry_out=None) -> list:
     """Memoize a freshly computed full-transcript merge; return caller rows.
 
     ``key`` is the ``(base, scope)`` pair computed BEFORE the merge from the
@@ -13220,17 +13259,21 @@ def _display_full_merge_store(session, key, merged, reader_kwargs, *, owner_posi
     stored = [dict(m) if isinstance(m, dict) else m for m in merged]
     summary = _display_merge_summary(stored)
     with _display_merge_cache_lock:
-        _display_full_merge_cache[sid] = {
+        new_entry = {
             "key": base,
             "scope": scope,
             "messages": stored,
             "owner_positions": (dict(owner_positions) if owner_positions is not None else None),
             "summary": summary,
             "stored_at": time.monotonic(),
+            "derived": {},
         }
+        _display_full_merge_cache[sid] = new_entry
         _display_full_merge_cache.move_to_end(sid, last=True)
         while len(_display_full_merge_cache) > _DISPLAY_FULL_MERGE_CACHE_MAX:
             _display_full_merge_cache.popitem(last=False)
+    if entry_out is not None:
+        entry_out["entry"] = new_entry
     return [dict(m) if isinstance(m, dict) else m for m in merged]
 
 
@@ -17957,6 +18000,7 @@ def _handle_session_get(handler, parsed) -> bool:
         _display_full_cache_hit = None
         _display_full_key_eligible = False
         _display_full_key = None
+        _display_full_entry = {}
         _state_db_reader_kwargs = None
         _display_owner_positions = ({} if load_messages and _cancelled_journal_turn_owner(
             getattr(s, "messages", None) or [], include_live_partial=True
@@ -18032,6 +18076,7 @@ def _handle_session_get(handler, parsed) -> bool:
                         _state_db_reader_kwargs,
                         owner_positions=_display_owner_positions,
                         summary_out=_display_cache_summary,
+                        entry_out=_display_full_entry,
                     )
             if _display_cache_hit is not None or _display_full_cache_hit is not None:
                 state_db_messages = []
@@ -18206,8 +18251,17 @@ def _handle_session_get(handler, parsed) -> bool:
                 _all_msgs,
                 _state_db_reader_kwargs,
                 owner_positions=_display_owner_positions,
+                entry_out=_display_full_entry,
             )
             _display_full_key = None
+        # #9767: a served/stored full-transcript entry also memoizes values
+        # derived from the state it vouches for (see
+        # _display_full_merge_derived_put for the re-validation contract).
+        _full_entry = (
+            _display_full_entry.get("entry")
+            if msg_limit is None and msg_before is None
+            else None
+        )
         if load_messages:
             _truncated_msgs, _messages_offset = _message_window_for_display(
                 _all_msgs,
@@ -18219,12 +18273,24 @@ def _handle_session_get(handler, parsed) -> bool:
                 _truncated_msgs = [dict(m) if isinstance(m, dict) else m for m in _truncated_msgs]
             if msg_limit is not None:
                 _truncated_msgs = _messages_for_limited_payload(_truncated_msgs)
-            _truncated_msgs = _hydrate_anchor_activity_scenes(
-                _truncated_msgs,
-                getattr(s, "anchor_activity_scenes", None),
-                message_offset=_messages_offset,
-                tool_calls=_display_tool_calls,
-            )
+            _hydrated_cached = _display_full_merge_derived_get(_full_entry, "hydrated")
+            if _hydrated_cached is not None and _messages_offset == 0:
+                _truncated_msgs = [dict(m) if isinstance(m, dict) else m for m in _hydrated_cached]
+            else:
+                _truncated_msgs = _hydrate_anchor_activity_scenes(
+                    _truncated_msgs,
+                    getattr(s, "anchor_activity_scenes", None),
+                    message_offset=_messages_offset,
+                    tool_calls=_display_tool_calls,
+                )
+                if _full_entry is not None and _messages_offset == 0:
+                    _display_full_merge_derived_put(
+                        s,
+                        _full_entry,
+                        _state_db_reader_kwargs,
+                        "hydrated",
+                        [dict(m) if isinstance(m, dict) else m for m in _truncated_msgs],
+                    )
         else:
             _truncated_msgs = []
             _messages_offset = 0
@@ -18459,14 +18525,23 @@ def _handle_session_get(handler, parsed) -> bool:
             and (not raw.get("is_cli_session") or imported_turn_marker)
         ):
             from api.session_ops import regeneration_authority, regeneration_state
-            canonical_state = regeneration_state(s)
-            revision = regeneration_authority(
-                s,
-                rows=canonical_state[0],
-                context=canonical_state[1],
-                full_transcript=True,
-                canonical_state=canonical_state,
+            _rev_missing = object()
+            revision = _display_full_merge_derived_get(
+                _full_entry, "regeneration_revision", _rev_missing
             )
+            if revision is _rev_missing:
+                canonical_state = regeneration_state(s)
+                revision = regeneration_authority(
+                    s,
+                    rows=canonical_state[0],
+                    context=canonical_state[1],
+                    full_transcript=True,
+                    canonical_state=canonical_state,
+                )
+                _display_full_merge_derived_put(
+                    s, _full_entry, _state_db_reader_kwargs,
+                    "regeneration_revision", revision,
+                )
             if revision:
                 raw["regeneration_revision"] = revision
         redact = public_session_projection(raw)

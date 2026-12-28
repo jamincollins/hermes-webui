@@ -326,3 +326,113 @@ def test_lru_bound(helper_env, monkeypatch):
         _store(routes, sess, {}, [dict(m) for m in sess.messages])
         sids.append(sid)
     assert list(routes._display_full_merge_cache) == sids[1:]
+
+
+# ── derived values memoized on a full-merge entry ──────────────────────────
+
+def _served_entry(routes, s, kwargs):
+    holder = {}
+    hit = routes._display_full_merge_cached_messages(s, kwargs, entry_out=holder)
+    assert hit is not None
+    return holder["entry"]
+
+
+def test_derived_value_round_trip(helper_env):
+    routes, s = helper_env.routes, helper_env.session
+    _store(routes, s, {}, [dict(m) for m in s.messages])
+    entry = _served_entry(routes, s, {})
+    assert routes._display_full_merge_derived_get(entry, "regeneration_revision", "MISSING") == "MISSING"
+    assert routes._display_full_merge_derived_put(s, entry, {}, "regeneration_revision", "rev-abc") is True
+    again = _served_entry(routes, s, {})
+    assert routes._display_full_merge_derived_get(again, "regeneration_revision") == "rev-abc"
+    # A falsy derived value (no revision) is memoized too, distinct from missing.
+    assert routes._display_full_merge_derived_put(s, entry, {}, "regeneration_revision", None) is True
+    assert routes._display_full_merge_derived_get(entry, "regeneration_revision", "MISSING") is None
+
+
+def test_derived_put_refused_when_key_moved(helper_env):
+    """A value computed while a commit landed must not attach to the old key."""
+    routes, s = helper_env.routes, helper_env.session
+    _store(routes, s, {}, [dict(m) for m in s.messages])
+    entry = _served_entry(routes, s, {})
+    helper_env.revision["value"] = ("rev", 2)  # commit lands mid-computation
+    assert routes._display_full_merge_derived_put(s, entry, {}, "regeneration_revision", "new") is False
+    assert routes._display_full_merge_derived_get(entry, "regeneration_revision", "MISSING") == "MISSING"
+
+
+def test_derived_put_refused_for_superseded_entry(helper_env):
+    routes, s = helper_env.routes, helper_env.session
+    _store(routes, s, {}, [dict(m) for m in s.messages])
+    old = _served_entry(routes, s, {})
+    _store(routes, s, {}, [dict(m) for m in s.messages])  # replaced by a newer store
+    assert routes._display_full_merge_cache[s.session_id] is not old
+    assert routes._display_full_merge_derived_put(s, old, {}, "hydrated", []) is False
+
+
+def test_derived_values_do_not_survive_revision_change(helper_env):
+    routes, s = helper_env.routes, helper_env.session
+    _store(routes, s, {}, [dict(m) for m in s.messages])
+    entry = _served_entry(routes, s, {})
+    routes._display_full_merge_derived_put(s, entry, {}, "regeneration_revision", "rev-1")
+    helper_env.revision["value"] = ("rev", 2)
+    # The entry itself is no longer served, so its derived values are unreachable.
+    assert routes._display_full_merge_cached_messages(s, {}) is None
+    assert s.session_id not in routes._display_full_merge_cache
+
+
+def test_derived_put_refused_for_active_session(helper_env):
+    routes, s = helper_env.routes, helper_env.session
+    _store(routes, s, {}, [dict(m) for m in s.messages])
+    entry = _served_entry(routes, s, {})
+    s.active_stream_id = "stream-live"
+    assert routes._display_full_merge_derived_put(s, entry, {}, "hydrated", []) is False
+
+
+def test_store_exposes_entry_with_empty_derived(helper_env):
+    routes, s = helper_env.routes, helper_env.session
+    sidecar = routes._webui_sidecar_lineage_messages_for_display(s)
+    key = routes._display_full_merge_key(s, sidecar, {}, state_db_signature=("rev", 1))
+    holder = {}
+    routes._display_full_merge_store(s, key, [dict(m) for m in s.messages], {}, entry_out=holder)
+    assert holder["entry"] is routes._display_full_merge_cache[s.session_id]
+    assert holder["entry"]["derived"] == {}
+
+
+@pytest.mark.parametrize("query", ["&msg_limit=all", ""])
+def test_full_hit_serves_identical_regeneration_and_hydration(env, query, monkeypatch):
+    """Handler-level: memo-served derived values must equal recomputed ones."""
+    routes = env.routes
+    if routes._state_db_session_signature(env.sid) is None:
+        pytest.skip("state.db session revision unavailable in this environment")
+    import api.session_ops as session_ops
+
+    calls = {"regen": 0, "hydrate": 0}
+    real_regen = session_ops.regeneration_state
+    real_hydrate = routes._hydrate_anchor_activity_scenes
+
+    def counting_regen(*a, **k):
+        calls["regen"] += 1
+        return real_regen(*a, **k)
+
+    def counting_hydrate(*a, **k):
+        calls["hydrate"] += 1
+        return real_hydrate(*a, **k)
+
+    monkeypatch.setattr(session_ops, "regeneration_state", counting_regen)
+    monkeypatch.setattr(routes, "_hydrate_anchor_activity_scenes", counting_hydrate)
+
+    first = _get(routes, env.sid, query)
+    after_first = dict(calls)
+    # Non-vacuous: both paths must actually run on the uncached request.
+    assert after_first["hydrate"] >= 1, after_first
+    assert after_first["regen"] >= 1, after_first
+    second = _get(routes, env.sid, query)
+    assert _stable(second) == _stable(first)
+    assert calls["hydrate"] == after_first["hydrate"], "hydration re-ran on a full hit"
+    assert calls["regen"] == after_first["regen"], "regeneration state re-read on a full hit"
+    # Cold recompute (all display memos cleared) must match the memo-served body.
+    with routes._display_merge_cache_lock:
+        routes._display_full_merge_cache.clear()
+        routes._display_merge_cache.clear()
+    cold = _get(routes, env.sid, query)
+    assert _stable(cold) == _stable(second)
