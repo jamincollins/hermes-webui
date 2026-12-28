@@ -13038,6 +13038,201 @@ _DISPLAY_MERGE_STREAMING_TTL_SECONDS = 5.0
 _display_merge_cache: "OrderedDict[str, dict]" = OrderedDict()
 _display_merge_cache_lock = threading.Lock()
 
+# perf (#9767): memoized FULL-transcript display merges for GET /api/session
+# requests without a msg_limit (bare shape and ``msg_limit=all``: outline jump,
+# jump-to-start, search-to-old-match, over-ceiling reloads).  Those paths
+# bypass the windowed cache above and used to re-read every state.db row
+# uncapped and re-run the whole lineage merge/projection chain on every
+# request -- 20-27s on a 66MB / 8.5k-message session, scaling with transcript
+# size.  Kept separate from ``_display_merge_cache`` because the two paths read
+# different state.db scopes (the windowed path reads a since_timestamp tail
+# superset; this one reads the full, possibly backstopped, row set) and the
+# full path additionally stitches the immediate lineage parent, so their
+# merged outputs are not interchangeable.  Same lock, same fail-closed key
+# machinery, plus a scope component for what only the full path depends on.
+# Bounded small: entries are shallow row copies (strings are shared with the
+# live session), so the per-entry overhead is the dict shells only.
+_DISPLAY_FULL_MERGE_CACHE_MAX = 4
+_display_full_merge_cache: "OrderedDict[str, dict]" = OrderedDict()
+
+
+def _display_full_merge_scope(session, reader_kwargs):
+    """Extra validity components only the full-transcript merge depends on.
+
+    - The immediate lineage parent: ``_merged_webui_lineage_messages_for_display``
+      stitches parent-only rows from it, and a non-snapshot parent is not
+      recorded in the lineage cache's ``parent_sigs``.  Any declared parent id
+      is covered (a superset of the parents the display helper actually
+      loads); an unreadable/missing parent signature disables caching.
+    - The exact state.db reader kwargs (row-identity flag, backstop limit):
+      different kwargs read different rows.
+
+    Returns None ("do not cache") whenever a component cannot be resolved.
+    """
+    from api.models import _sidecar_stat_signature
+
+    parent_id = str(getattr(session, "parent_session_id", "") or "").strip()
+    parent_sig = None
+    if parent_id:
+        if not is_safe_session_id(parent_id):
+            return None
+        try:
+            parent_sig = _sidecar_stat_signature(SESSION_DIR / f"{parent_id}.json")
+        except Exception:
+            return None
+        if parent_sig is None:
+            return None
+        if isinstance(parent_sig, list):
+            parent_sig = tuple(parent_sig)
+    try:
+        kwargs_key = tuple(
+            sorted((str(key), repr(value)) for key, value in dict(reader_kwargs or {}).items())
+        )
+    except Exception:
+        return None
+    return ("full", parent_id, parent_sig, kwargs_key)
+
+
+def _display_full_merge_key(
+    session,
+    sidecar_messages,
+    reader_kwargs,
+    *,
+    state_db_signature=None,
+):
+    """Return ``(base_key, scope)`` for the full-transcript merge, or None.
+
+    ``state_db_signature`` must be the commit-reliable session revision (the
+    probe passes None to read it live; the store passes the signature that
+    bracketed its state.db read).  Never fingerprints loaded rows: the probe
+    runs before they are loaded, and a None signature fails closed.
+    """
+    sid = str(getattr(session, "session_id", "") or "")
+    if not sid or not is_safe_session_id(sid):
+        return None
+    if state_db_signature is None:
+        state_db_signature = _state_db_session_signature(
+            sid, getattr(session, "profile", None) or None
+        )
+        if state_db_signature is None:
+            return None
+    base = _display_merge_cache_key(
+        session,
+        list(sidecar_messages or []),
+        None,
+        state_db_signature=state_db_signature,
+    )
+    if base is None:
+        return None
+    scope = _display_full_merge_scope(session, reader_kwargs)
+    if scope is None:
+        return None
+    return (base, scope)
+
+
+def _display_full_merge_cached_messages(
+    session,
+    reader_kwargs,
+    *,
+    owner_positions=None,
+    summary_out=None,
+):
+    """Return the memoized full-transcript merge (READ-ONLY list) or None.
+
+    Probed BEFORE the uncapped state.db read so a hit skips both the read and
+    the merge chain.  Fail-closed: None when the session is active/pending,
+    no entry exists, any key component cannot be resolved, or the stored key
+    differs.  On a hit ``summary_out`` receives the O(N) summaries and the
+    caller copies only the rows it returns (window-only contract, identical
+    to ``_display_merge_cached_messages``).
+    """
+    if _display_merge_session_is_active(session):
+        return None
+    sid = str(getattr(session, "session_id", "") or "")
+    if not sid:
+        return None
+    with _display_merge_cache_lock:
+        if sid not in _display_full_merge_cache:
+            return None
+    sidecar_messages = _webui_sidecar_lineage_messages_for_display(session)
+    key = _display_full_merge_key(session, sidecar_messages, reader_kwargs)
+    if key is None:
+        # Unresolvable key: the entry can no longer be validated, so it can
+        # never be served -- release it rather than pin a full transcript.
+        with _display_merge_cache_lock:
+            _display_full_merge_cache.pop(sid, None)
+        return None
+    base, scope = key
+    with _display_merge_cache_lock:
+        entry = _display_full_merge_cache.get(sid)
+        if (
+            entry is None
+            or entry.get("scope") != scope
+            or not _display_merge_cache_entry_usable(entry, base)
+        ):
+            # A stale full transcript is the largest object either display
+            # cache can hold; drop it now instead of retaining it until LRU
+            # pressure (it can never be served again under this key).
+            if entry is not None:
+                _display_full_merge_cache.pop(sid, None)
+            return None
+        if owner_positions is not None:
+            if entry.get("owner_positions") is None:
+                return None
+            owner_positions.clear()
+            owner_positions.update(entry["owner_positions"])
+        elif entry.get("owner_positions") is not None:
+            # Stored by a request that tracked journal-owner positions; this
+            # request does not, so its rebasing inputs differ -- recompute.
+            return None
+        _display_full_merge_cache.move_to_end(sid, last=True)
+        if summary_out is not None:
+            summary_out.clear()
+            summary_out.update(entry["summary"])
+        return entry["messages"]
+
+
+def _display_full_merge_store(session, key, merged, reader_kwargs, *, owner_positions=None) -> list:
+    """Memoize a freshly computed full-transcript merge; return caller rows.
+
+    ``key`` is the ``(base, scope)`` pair computed BEFORE the merge from the
+    signature that bracketed the state.db read.  It is recomputed here and the
+    entry is stored only if nothing moved while the merge ran (sidecar save,
+    lineage parent write, state.db commit, session becoming active).  The
+    cache keeps its own shallow row copies, so later in-place edits of the
+    live session rows cannot leak into it, and the caller receives a second
+    set of shallow copies it may annotate (same contract as the windowed
+    cache).  Returns ``merged`` unchanged when nothing was stored.
+    """
+    if key is None or not isinstance(merged, list):
+        return merged
+    sid = str(getattr(session, "session_id", "") or "")
+    if not sid or _display_merge_session_is_active(session):
+        return merged
+    base, scope = key
+    current = _display_full_merge_key(
+        session,
+        _webui_sidecar_lineage_messages_for_display(session),
+        reader_kwargs,
+    )
+    if current is None or current != key:
+        return merged
+    stored = [dict(m) if isinstance(m, dict) else m for m in merged]
+    summary = _display_merge_summary(stored)
+    with _display_merge_cache_lock:
+        _display_full_merge_cache[sid] = {
+            "key": base,
+            "scope": scope,
+            "messages": stored,
+            "owner_positions": (dict(owner_positions) if owner_positions is not None else None),
+            "summary": summary,
+            "stored_at": time.monotonic(),
+        }
+        _display_full_merge_cache.move_to_end(sid, last=True)
+        while len(_display_full_merge_cache) > _DISPLAY_FULL_MERGE_CACHE_MAX:
+            _display_full_merge_cache.popitem(last=False)
+    return [dict(m) if isinstance(m, dict) else m for m in merged]
+
 
 def _display_merge_cache_entry_usable(entry, cache_key) -> bool:
     if entry is None or entry.get("key") != cache_key:
@@ -17756,6 +17951,13 @@ def _handle_session_get(handler, parsed) -> bool:
         # list itself (never mutate it) and this carries its O(N) summaries.
         _display_cache_summary = {}
         _display_state_db_signature = None
+        # Full-transcript (no msg_limit) memo, #9767: hit list (READ-ONLY,
+        # summaries in _display_cache_summary), eligibility, and the
+        # pre-merge key a miss stores under.
+        _display_full_cache_hit = None
+        _display_full_key_eligible = False
+        _display_full_key = None
+        _state_db_reader_kwargs = None
         _display_owner_positions = ({} if load_messages and _cancelled_journal_turn_owner(
             getattr(s, "messages", None) or [], include_live_partial=True
         ) else None)
@@ -17814,8 +18016,31 @@ def _handle_session_get(handler, parsed) -> bool:
             if _display_cache_hit is not None:
                 state_db_messages = []
             else:
+                # #9767: full-transcript requests (bare shape / msg_limit=all)
+                # get the same probe-before-load treatment from their own,
+                # separately scoped memo. A hit skips the uncapped state.db
+                # read AND the merge chain; any miss falls through unchanged.
+                _display_full_key_eligible = (
+                    msg_limit is None
+                    and msg_before is None
+                    and not getattr(s, "active_stream_id", None)
+                    and not getattr(s, "pending_user_message", None)
+                )
+                if _display_full_key_eligible:
+                    _display_full_cache_hit = _display_full_merge_cached_messages(
+                        s,
+                        _state_db_reader_kwargs,
+                        owner_positions=_display_owner_positions,
+                        summary_out=_display_cache_summary,
+                    )
+            if _display_cache_hit is not None or _display_full_cache_hit is not None:
+                state_db_messages = []
+            else:
                 if (
-                    msg_limit is not None
+                    (
+                        msg_limit is not None
+                        or _display_full_key_eligible
+                    )
                     and not getattr(s, "active_stream_id", None)
                     and not getattr(s, "pending_user_message", None)
                 ):
@@ -17875,6 +18100,11 @@ def _handle_session_get(handler, parsed) -> bool:
                         msg_before=msg_before,
                         owner_positions=_display_owner_positions,
                     )
+            elif _display_full_cache_hit is not None:
+                # #9767: memoized full-transcript merge (READ-ONLY list; the
+                # window step below copies the rows it returns because
+                # _display_cache_summary is populated).
+                _all_msgs = _display_full_cache_hit
             else:
                 state_db_messages = _suppress_native_image_display_mirrors(
                     s,
@@ -17892,6 +18122,16 @@ def _handle_session_get(handler, parsed) -> bool:
                 sidecar_messages = _webui_sidecar_lineage_messages_for_display(
                     s, owner_positions=lineage_owners,
                 )
+                # #9767: key the full merge BEFORE running it, from the
+                # signature that bracketed the state.db read; the store
+                # re-derives it afterwards and only memoizes if unchanged.
+                if _display_full_key_eligible and _display_state_db_signature is not None:
+                    _display_full_key = _display_full_merge_key(
+                        s,
+                        sidecar_messages,
+                        _state_db_reader_kwargs,
+                        state_db_signature=_display_state_db_signature,
+                    )
                 lineage_parent = _webui_lineage_parent_session_for_display(s)
                 projection_sidecar_messages = _merged_webui_lineage_messages_for_display(
                     s,
@@ -17957,6 +18197,17 @@ def _handle_session_get(handler, parsed) -> bool:
             _display_tool_calls = _display_rebased_tool_calls(
                 _display_tool_calls, _display_owner_positions
             )
+        if _display_full_key is not None:
+            # #9767: owner positions are final here; memoize the full merge
+            # and continue with caller-owned shallow copies.
+            _all_msgs = _display_full_merge_store(
+                s,
+                _display_full_key,
+                _all_msgs,
+                _state_db_reader_kwargs,
+                owner_positions=_display_owner_positions,
+            )
+            _display_full_key = None
         if load_messages:
             _truncated_msgs, _messages_offset = _message_window_for_display(
                 _all_msgs,
