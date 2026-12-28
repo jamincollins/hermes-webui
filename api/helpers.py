@@ -1064,6 +1064,9 @@ def _build_exact_value_scrub():
                 if len(scopes) != len(registry):
                     drift = True
                 vault_part = tuple((k, tuple(registry.get(k) or ())) for k in scopes)
+            # A member this enumeration cannot use (layout change) is drift too.
+            if any(not isinstance(v, str) for _k, bucket in vault_part for v in bucket):
+                drift = True
         sources_part = ()
         if sources_ok:
             registry = _sources._VALUES_BY_HOME
@@ -1075,6 +1078,8 @@ def _build_exact_value_scrub():
                 sources_part = tuple((k, registry.get(k)) for k in list(registry))
             for _key, entry in sources_part:
                 if not isinstance(entry, (tuple, _sources._Applied)):
+                    drift = True
+                elif isinstance(entry, tuple) and any(not isinstance(v, str) for v in entry):
                     drift = True
         return (vault_part, sources_part), drift
 
@@ -1136,6 +1141,11 @@ def _build_exact_value_scrub():
             and (not sources_ok or not _sources._VALUES_BY_HOME)
             and all(enumerated for enumerated, _scrub_fn in current_profile)
         ):
+            if cache["pairs"]:
+                # Nothing registered any more: release the cached secret strings.
+                with cache_lock:
+                    cache["key"] = None
+                    cache["pairs"] = ()
             return text
         pairs, drift = _registered_pairs()
         for value, mask in pairs:
@@ -1146,6 +1156,7 @@ def _build_exact_value_scrub():
                 text = scrub(text)
         return text
 
+    _scrub._cache = cache  # introspection for tests
     return _scrub
 
 _exact_value_scrub = _build_exact_value_scrub()

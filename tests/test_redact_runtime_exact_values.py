@@ -342,3 +342,137 @@ def test_module_without_expected_internals_still_scrubs(agent_redact, monkeypatc
     agent_redact.register_vault_redaction_value(VALUE)
     for name, text in CASES.items():
         assert VALUE not in scrub(text), name
+
+
+# ── review round 6: pin the guards the suite did not cover ─────────────────
+
+
+def _other_profile_home(monkeypatch, tmp_path):
+    from hermes_constants import get_hermes_home
+
+    other = tmp_path / "profiles" / "probe-other"
+    other.mkdir(parents=True)
+    return str(get_hermes_home()), str(other)
+
+
+def test_unclassified_other_profile_publish_is_masked(agent_redact, monkeypatch, tmp_path):
+    """T1: another profile's publish the Agent has not classified yet (an
+    _Applied entry) must be masked in marker-free text, which never reaches
+    the Agent and which the Agent's current-profile scrub would not cover."""
+    sources = pytest.importorskip("agent.redact_secret_sources")
+    if not hasattr(sources, "_Applied"):
+        pytest.skip("installed agent lacks _Applied")
+    _home, other = _other_profile_home(monkeypatch, tmp_path)
+    _publish_or_skip(sources, other, {"PROBE_API_TOKEN": VALUE})
+    try:
+        assert any(isinstance(e, sources._Applied) for e in sources._VALUES_BY_HOME.values()), (
+            "precondition: entry must still be unclassified"
+        )
+        text = CASES["small_no_marker"]
+        assert not helpers._might_contain_sensitive_text_uncached(text)
+        assert VALUE not in helpers._redact_text(text, _enabled=True)
+        assert any(isinstance(e, sources._Applied) for e in sources._VALUES_BY_HOME.values()), (
+            "the WebUI must classify a private copy, not the Agent's registry entry"
+        )
+    finally:
+        sources.publish_secret_source_values(other, {})
+
+
+def test_plugin_pattern_added_after_cache_reclassifies(agent_redact, monkeypatch, tmp_path):
+    """T2: a plugin pattern registered after the list was cached can make a
+    pending value worth registering; the cache must not keep the old list."""
+    sources = pytest.importorskip("agent.redact_secret_sources")
+    for name in ("register_redaction_patterns", "_reset_plugin_redaction_patterns"):
+        if not hasattr(agent_redact, name):
+            pytest.skip(f"installed agent.redact lacks {name}")
+    _home, other = _other_profile_home(monkeypatch, tmp_path)
+    plain = "qzR" + "h4Jk8Lp2Vn6Tb3"
+    _publish_or_skip(sources, other, {"PLAIN_SETTING": plain})
+    try:
+        text = f"abc{plain} ok"  # glued: the pattern itself does not match here
+        assert plain in helpers._redact_text(text, _enabled=True), (
+            "precondition: value not worth registering before the plugin pattern"
+        )
+        if not agent_redact.register_redaction_patterns([r"qzR[A-Za-z0-9]{12,}"], source="test"):
+            pytest.skip("installed agent rejected the probe pattern")
+        assert plain not in helpers._redact_text(text, _enabled=True)
+    finally:
+        agent_redact._reset_plugin_redaction_patterns()
+        sources.publish_secret_source_values(other, {})
+
+
+@pytest.mark.parametrize("inject_at", ["_exact_forms", "secret_source_values"])
+def test_secret_source_revoke_and_republish_during_build(agent_redact, monkeypatch, tmp_path, inject_at):
+    """T3: a revoke + equal republish of another profile's publish while the
+    WebUI builds its list must not leave a cached list that misses it."""
+    sources = pytest.importorskip("agent.redact_secret_sources")
+    if not hasattr(sources, inject_at):
+        pytest.skip(f"installed agent lacks {inject_at}")
+    _home, other = _other_profile_home(monkeypatch, tmp_path)
+    values = {"PROBE_API_TOKEN": VALUE}
+    _publish_or_skip(sources, other, values)
+    real = getattr(sources, inject_at)
+    fired = {"n": 0}
+
+    def wrapper(*a, **k):
+        if fired["n"] == 0:
+            fired["n"] += 1
+            sources.publish_secret_source_values(other, {})       # other thread: revoke ...
+            try:
+                return real(*a, **k)
+            finally:
+                sources.publish_secret_source_values(other, values)  # ... republish, equal entry
+        return real(*a, **k)
+
+    monkeypatch.setattr(sources, inject_at, wrapper)
+    try:
+        text = CASES["small_no_marker"]
+        helpers._redact_text(text, _enabled=True)  # build (may fire the injection)
+        for _ in range(3):
+            for name, t in CASES.items():
+                assert VALUE not in helpers._redact_text(t, _enabled=True), (inject_at, name)
+    finally:
+        monkeypatch.undo()
+        sources.publish_secret_source_values(other, {})
+
+
+def test_non_string_registry_member_fails_closed(agent_redact, monkeypatch):
+    """R1: a member the enumeration cannot use is drift, so the Agent's own
+    current-profile scrub runs as well."""
+    vault_mod = sys.modules.get("agent.redact_vault_values")
+    if vault_mod is None:
+        pytest.skip("agent.redact_vault_values unavailable")
+    agent_redact.register_vault_redaction_value(VALUE)
+    calls = {"n": 0}
+
+    def counting(text):
+        # Stub: only records that the fail-closed path ran (the real Agent
+        # function cannot handle the injected non-string member itself).
+        calls["n"] += 1
+        return text
+
+    monkeypatch.setattr(vault_mod, "redact_registered_vault_values", counting)
+    scrub = helpers._build_exact_value_scrub()
+    scrub(CASES["small_no_marker"])
+    assert calls["n"] == 0, "no drift: the Agent's scrub is not needed"
+    with vault_mod._VAULT_REDACTION_LOCK:
+        bucket = vault_mod._VAULT_REDACTION_VALUES[vault_mod.vault_scope()]
+        bucket[("not", "a", "string")] = None
+    try:
+        assert VALUE not in scrub(CASES["small_no_marker"])
+        assert calls["n"] >= 1, "non-string member must trigger the fail-closed path"
+    finally:
+        with vault_mod._VAULT_REDACTION_LOCK:
+            bucket.pop(("not", "a", "string"), None)
+
+
+def test_cached_values_released_when_registries_empty(agent_redact):
+    """R3: once nothing is registered, the cached list (which holds the
+    secret strings) is dropped, not retained indefinitely."""
+    scrub = helpers._build_exact_value_scrub()
+    agent_redact.register_vault_redaction_value(VALUE)
+    assert VALUE not in scrub(CASES["small_no_marker"])
+    assert scrub._cache["pairs"], "precondition: the list was cached"
+    agent_redact.clear_vault_redaction_values()
+    scrub(CASES["small_no_marker"])
+    assert scrub._cache["pairs"] == ()
